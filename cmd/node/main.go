@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/tls"
 	"crypto/x509"
-	"fmt"
 	"log"
 	"net"
 	"os"
@@ -54,13 +53,10 @@ func main() {
 			log.Fatal(err)
 		}
 
-		ser, err := yaml.Marshal(&cfg)
+		controllerServer, err = controller.New(cfg)
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Println(string(ser))
-
-		controllerServer = controller.New(cfg)
 	}
 
 	var lis net.Listener

@@ -10,13 +10,10 @@ For deployment, see [truenas-csi-chart](https://github.com/dravanet/truenas-csi-
 
 ## Configuration
 
-__TL;DR__ see [examples](examples).
+__TL;DR__ see [examples](examples). The full structure is in [config.go](pkg/config/config.go).
 
-The driver needs configuration to access one or more TrueNAS instances. Check [config.go](pkg/config/config.go) for full configuration structure.
+Configuration is YAML, passed to the application with `-controller-config`; this enables controller services. The top level maps NAS names to configurations:
 
-The configuration has `yaml` syntax, must be passed to the application with `-controller-config` argument. This enables controller services.
-
-The configuration file format is:
 ```yaml
 truenas-1: <truenas-config>
 backup: <truenas-config>
@@ -24,83 +21,89 @@ default: <truenas-config>
 ```
 
 A `truenas-config` has the structure:
-```
-apiurl: <url of truenas api>
-[username: <username for api access>]
-[password: <password for api access>]
-[apikey: <api key for api access>]
-[nfs: <nfs configuration>]
-[iscsi: <iscsi configuration>]
+
+```yaml
+apikey: <api key>              # required
+apiurl: <TrueNAS API URL>      # legacy backend
+csiurl: <CSI gRPC endpoint>    # CSI endpoint backend; takes precedence over apiurl
+insecureSkipVerify: [true|false]
+username: <legacy API user>
+password: <legacy API password>
+nfs: <nfs-config>
+iscsi: <iscsi-config>
 configurations:
   sub-config-1: <configuration>
   default: <configuration>
 ```
 
-`apikey` is recommended over `username`+`password`.
+Each NAS uses either the legacy TrueNAS API (`apiurl`) or the CSI endpoint (`csiurl`); at least one is required. If both are set, `csiurl` wins, `apiurl` is ignored, and a warning is logged. `apikey` is required for every NAS; `username`/`password` are still accepted by the legacy API client but do not replace `apikey`.
 
-`nfs` configuration has the strucure:
+`csiurl` must point to another instance of this driver, normally the embedded TrueNAS CSI controller in middlewared. The remote must return this driver's `b64` volume context; arbitrary CSI drivers will not work.
+
+The NAS key is the top-level YAML key and must match the value of the `truenas-csi.dravanet.net/nas` StorageClass parameter (or `default` when omitted). It must be non-empty and must not contain `:`. The key is the routing prefix: the Go controller adds `<nas>:` to `CreateVolume`/`CreateSnapshot` responses and strips it before forwarding other requests. The remote therefore only deals with plain ZFS names (`<dataset>` and `<dataset>@<snap>`).
+
+The `csiurl` backend forwards every controller RPC it implements (volume create/delete/validate/expand and snapshot create/delete) to the configured endpoint and translates ids at the boundary. It performs no local TrueNAS API calls. `apikey` is sent as `authorization: Bearer <apikey>` metadata. In the embedded-controller setup, `csiurl` points at nginx on the TrueNAS UI port, which routes `/csi.v1.*` to middlewared's Unix socket.
+
+Accepted `csiurl` address forms:
+
+- TLS: `grpcs://host:port`, `https://host:port`, `tls://host:port`
+- plaintext: `grpc://host:port`, `http://host:port`, `tcp://host:port`
+- resolver/bare: `host:port`, `dns:///host:port`, `unix:///path/to/socket`
+
+TLS certificates are verified against the system trust store. For self-signed certificates, set `insecureSkipVerify: true` on the NAS; this also disables verification for an HTTPS `apiurl`. See [examples/csiurl.yml](examples/csiurl.yml).
+
+`nfs` configuration:
+
 ```yaml
 server: <server address>
-[allowedhosts: [array of allowed hosts to access share]]
-[allowednetworks: [array of allowed networks to access share]]
+allowedhosts: [<hosts to grant access>]
+allowednetworks: [<networks to grant access>]
 ```
 
-`iscsi` configuration has the structure:
+`iscsi` configuration:
+
 ```yaml
 portal: <portal address>
 portalid: <portal id in TrueNAS>
 ```
 
-Each `configuration` section has the structure:
+Each `configuration` section:
+
 ```yaml
 dataset: <root dataset>
 deletePolicy: [delete|retain]
-[sparse: [true|false]]
-[nfs: <nfs sub-configuration>]
-[iscsi: <iscsi sub-configuration>]
+sparse: [true|false]
+nfs: <nfs sub-configuration>
+iscsi: <iscsi sub-configuration>
 ```
 
-## Detailed operation
+## Selection
 
-During volume create, evaluating capability requests, the driver makes a decision to create an nfs or an iscsi share.
+On CreateVolume, the `truenas-csi.dravanet.net/nas` and `truenas-csi.dravanet.net/config` parameters select the NAS and its sub-configuration. Omitted values fall back to the `default` entries.
 
-Then a dataset is created under the selected `configuration` section. If nfs was chosen, an nfs export is created according to the selected configuration's nfs section. If iscsi was chosen, a new secret/target is created according to the selected configuration's iscsi section. Then, connection parameters are returned in the volume_context.
+## Operation
 
-## NAS configuration selection
-
-On CreateVolume request, parameters may specify which TrueNAS to use, and may select its sub-configuration. Any of these parameters may be omitted, then `default` entries are looked up.
-
-Parameter name | Effect
----------------|--------
-truenas-csi.dravanet.net/nas | NAS Selection
-truenas-csi.dravanet.net/config | Sub-configuration selection
-
-## Implementation goals
-
-- Use TrueNAS API only.
-- Meet CSI requirements as much as can
-  - idempotency during volume operations
-  - implement as much capabilities
+During CreateVolume, the driver chooses NFS or iSCSI from the requested capabilities, creates a dataset under the selected configuration, and creates the matching NFS export or iSCSI target/secret. Connection parameters are returned in `volume_context`.
 
 ## Capabilities
 
-The following capabilities are supported from CSI Specification 1.3.0:
+Based on CSI Specification 1.13.0.
 
 Plugin:
 - online volume expansion
 
 Controller:
 - create/delete volume
-- expand-volume
+- create/delete snapshot (csiurl backend only)
+- create volume from snapshot (csiurl backend only)
+- expand volume
 
 Node:
-- stage-unstage volume
+- stage/unstage volume
 - get volume stats
 - expand volume
 
-## Planned features
-
-- Snapshot handling
+The controller advertises `CREATE_DELETE_SNAPSHOT` unconditionally, but snapshot support is implemented only by the csiurl backend. `CreateSnapshot` and `DeleteSnapshot` are forwarded to the remote controller with the NAS prefix stripped from their ids, and the prefix is added back to snapshot responses. The legacy `apiurl` backend returns `UNIMPLEMENTED` for snapshot RPCs.
 
 ## Related projects
 

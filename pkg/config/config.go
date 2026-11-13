@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"strings"
 )
 
 // CSIConfiguration
@@ -22,6 +23,18 @@ type FreeNAS struct {
 
 	// TrueNAS Core : ApiKey
 	APIKey string `yaml:"apikey,omitempty"`
+
+	// CSIURL, when set, makes the controller forward all controller requests
+	// for this NAS to another instance of this driver, normally the embedded
+	// TrueNAS CSI controller in middlewared, instead of using the TrueNAS API.
+	// The remote must use the same NAS key and return this driver's volume
+	// context. The grpcs://, https:// and tls:// schemes enable TLS; other
+	// supported forms use plaintext.
+	CSIURL string `yaml:"csiurl,omitempty"`
+
+	// InsecureSkipVerify disables TLS certificate verification for this NAS.
+	// It applies to HTTPS apiurl and TLS csiurl connections.
+	InsecureSkipVerify bool `yaml:"insecureSkipVerify,omitempty"`
 
 	// NFS holds global nfs configuration
 	NFS *NFS `yaml:"nfs,omitempty"`
@@ -86,6 +99,13 @@ type ISCSI struct {
 // Validate validates configuration
 func (cfg *CSIConfiguration) Validate() error {
 	for name, nas := range *cfg {
+		if name == "" || strings.ContainsRune(name, ':') {
+			return fmt.Errorf(
+				"NAS name %q is invalid: must be non-empty and must not contain ':'",
+				name,
+			)
+		}
+
 		if err := nas.Validate(); err != nil {
 			return err
 		}

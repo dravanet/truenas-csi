@@ -1,4 +1,4 @@
-package controller
+package httpapi
 
 import (
 	"context"
@@ -14,19 +14,19 @@ import (
 	"github.com/dravanet/truenas-csi/pkg/volumecontext"
 )
 
-func (cs *server) createNFSVolume(ctx context.Context, cl *TruenasOapi.Client, nfs *config.NFS, reqName string, dataset string) (
+func (cs *Backend) createNFSVolume(ctx context.Context, nfs *config.NFS, reqName string, dataset string) (
 	volumeContext *volumecontext.VolumeContext,
 	err error) {
 
 	paths := []string{path.Join("/mnt", dataset)}
 
-	share, err := cs.getNFSShareByComment(ctx, cl, reqName)
+	share, err := cs.getNFSShareByComment(ctx, reqName)
 	if err != nil {
 		return
 	}
 
 	if share == nil {
-		product_type, err := cs.getTruenasProductType(ctx, cl)
+		product_type, err := cs.getTruenasProductType(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -49,7 +49,7 @@ func (cs *server) createNFSVolume(ctx context.Context, cl *TruenasOapi.Client, n
 		default:
 			postBody.Paths = &paths
 		}
-		if _, err = handleNasResponse(cl.PostSharingNfs(ctx, postBody)); err != nil {
+		if _, err = handleNasResponse(cs.truenasClient.PostSharingNfs(ctx, postBody)); err != nil {
 			return nil, err
 		}
 	} else {
@@ -71,16 +71,16 @@ func (cs *server) createNFSVolume(ctx context.Context, cl *TruenasOapi.Client, n
 	return
 }
 
-func (cs *server) deleteNFSVolume(ctx context.Context, cl *TruenasOapi.Client, di *datasetInfo) error {
+func (cs *Backend) deleteNFSVolume(ctx context.Context, di *datasetInfo) error {
 	// Lookup nfs share
-	share, err := cs.getNFSShareByComment(ctx, cl, di.Comments)
+	share, err := cs.getNFSShareByComment(ctx, di.Comments)
 	if err != nil {
 		return err
 	}
 
 	if share != nil {
 		// Delete nfs share
-		if _, err = handleNasResponse(cl.DeleteSharingNfsIdId(ctx, *share.ID)); err != nil {
+		if _, err = handleNasResponse(cs.truenasClient.DeleteSharingNfsIdId(ctx, *share.ID)); err != nil {
 			return err
 		}
 	}
@@ -95,9 +95,9 @@ type nfsShare struct {
 	Path    *string  `json:"path"`
 }
 
-func (cs *server) getNFSShareByComment(ctx context.Context, cl *TruenasOapi.Client, comment string) (share *nfsShare, err error) {
+func (cs *Backend) getNFSShareByComment(ctx context.Context, comment string) (share *nfsShare, err error) {
 	var nfsshareresp []byte
-	if nfsshareresp, err = handleNasResponse(cl.GetSharingNfs(ctx, &TruenasOapi.GetSharingNfsParams{}, truenasOapiFilter("comment", comment))); err != nil {
+	if nfsshareresp, err = handleNasResponse(cs.truenasClient.GetSharingNfs(ctx, &TruenasOapi.GetSharingNfsParams{}, truenasOapiFilter("comment", comment))); err != nil {
 		return
 	}
 	var shares []nfsShare

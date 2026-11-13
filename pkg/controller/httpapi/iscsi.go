@@ -1,4 +1,4 @@
-package controller
+package httpapi
 
 import (
 	"context"
@@ -20,7 +20,7 @@ import (
 	"github.com/dravanet/truenas-csi/pkg/volumecontext"
 )
 
-func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client, iscsi *config.ISCSI, reqName string, dataset string, targetName string) (
+func (cs *Backend) createISCSIVolume(ctx context.Context, iscsi *config.ISCSI, reqName string, dataset string, targetName string) (
 	volumeContext *volumecontext.VolumeContext,
 	err error) {
 
@@ -37,7 +37,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 	rand.Read(sbytes)
 	serial := hex.EncodeToString(sbytes)
 
-	extentcreateresp, err := cl.PostIscsiExtent(ctx, TruenasOapi.IscsiExtentCreate0{
+	extentcreateresp, err := cs.truenasClient.PostIscsiExtent(ctx, TruenasOapi.IscsiExtentCreate0{
 		Name:        &targetName,
 		Type:        &extenttype,
 		Disk:        &zvolpath,
@@ -59,7 +59,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 	default:
 		// Create failed due to conflict or other errors
 		var extent *iscsiExtent
-		extent, err = cs.getISCSIExtentByName(ctx, cl, targetName)
+		extent, err = cs.getISCSIExtentByName(ctx, targetName)
 		if err != nil {
 			return
 		}
@@ -78,7 +78,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 
 	// Create iSCSI
 	var target *iscsiTarget
-	target, err = cs.getISCSITargetByName(ctx, cl, targetName)
+	target, err = cs.getISCSITargetByName(ctx, targetName)
 	if err != nil {
 		return
 	}
@@ -86,7 +86,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 	if target == nil {
 		// Lookup existing auth
 		var auth *iscsiAuth
-		auth, err = cs.getIscsiAuthByUser(ctx, cl, targetName)
+		auth, err = cs.getIscsiAuthByUser(ctx, targetName)
 		if err != nil {
 			return
 		}
@@ -106,7 +106,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 				},
 			}
 
-			if auth.ID, err = handleNasCreateResponse(cl.PostIscsiAuth(ctx, auth.IscsiAuthCreate0)); err != nil {
+			if auth.ID, err = handleNasCreateResponse(cs.truenasClient.PostIscsiAuth(ctx, auth.IscsiAuthCreate0)); err != nil {
 				return
 			}
 		} else {
@@ -116,7 +116,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 
 		// Update auth group
 		if *auth.Tag == -1 {
-			if _, err = handleNasResponse(cl.PutIscsiAuthIdId(ctx, auth.ID, TruenasOapi.IscsiAuthUpdate1{
+			if _, err = handleNasResponse(cs.truenasClient.PutIscsiAuthIdId(ctx, auth.ID, TruenasOapi.IscsiAuthUpdate1{
 				Tag: &auth.ID,
 			})); err != nil {
 				return
@@ -124,7 +124,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 		}
 
 		// Create target
-		if targetID, err = handleNasCreateResponse(cl.PostIscsiTarget(ctx, TruenasOapi.IscsiTargetCreate0{
+		if targetID, err = handleNasCreateResponse(cs.truenasClient.PostIscsiTarget(ctx, TruenasOapi.IscsiTargetCreate0{
 			Name: &targetName,
 			Groups: &[]map[string]interface{}{
 				{
@@ -138,7 +138,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 		}
 	} else {
 		var auth *iscsiAuth
-		auth, err = cs.getIscsiAuthByTarget(ctx, cl, target)
+		auth, err = cs.getIscsiAuthByTarget(ctx, target)
 		if err != nil {
 			return
 		}
@@ -151,7 +151,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 
 	// Create association
 	lunid := 0
-	assoccreateresponse, err := cl.PostIscsiTargetextent(ctx, TruenasOapi.IscsiTargetextentCreate0{
+	assoccreateresponse, err := cs.truenasClient.PostIscsiTargetextent(ctx, TruenasOapi.IscsiTargetextentCreate0{
 		Target: &targetID,
 		Extent: &extentID,
 		Lunid:  &lunid,
@@ -166,7 +166,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 	default:
 		// Create failed due to conflict or other errors
 		var assoc *http.Response
-		assoc, err = cl.GetIscsiTargetextent(ctx, &TruenasOapi.GetIscsiTargetextentParams{},
+		assoc, err = cs.truenasClient.GetIscsiTargetextent(ctx, &TruenasOapi.GetIscsiTargetextentParams{},
 			truenasOapiFilter("target", fmt.Sprintf("%d", targetID)),
 			truenasOapiFilter("extent", fmt.Sprintf("%d", extentID)),
 		)
@@ -180,7 +180,7 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 
 	// Obtain Target name
 	var iscsiglobalresp []byte
-	if iscsiglobalresp, err = handleNasResponse(cl.GetIscsiGlobal(ctx)); err != nil {
+	if iscsiglobalresp, err = handleNasResponse(cs.truenasClient.GetIscsiGlobal(ctx)); err != nil {
 		return
 	}
 	var result TruenasOapi.IscsiGlobalUpdate0
@@ -209,44 +209,44 @@ func (cs *server) createISCSIVolume(ctx context.Context, cl *TruenasOapi.Client,
 	return
 }
 
-func (cs *server) deleteISCSIVolume(ctx context.Context, cl *TruenasOapi.Client, di *datasetInfo) error {
+func (cs *Backend) deleteISCSIVolume(ctx context.Context, di *datasetInfo) error {
 	_, targetName := path.Split(di.ID)
 
 	// Lookup target
-	target, err := cs.getISCSITargetByName(ctx, cl, targetName)
+	target, err := cs.getISCSITargetByName(ctx, targetName)
 	if err != nil {
 		return err
 	}
 
 	if target != nil {
 		// Lookup auth
-		auth, err := cs.getIscsiAuthByTarget(ctx, cl, target)
+		auth, err := cs.getIscsiAuthByTarget(ctx, target)
 		if err != nil {
 			return err
 		}
 
 		// Delete target
-		if _, err = handleNasResponse(cl.DeleteIscsiTargetIdId(ctx, target.ID, false)); err != nil {
+		if _, err = handleNasResponse(cs.truenasClient.DeleteIscsiTargetIdId(ctx, target.ID, false)); err != nil {
 			return err
 		}
 
 		// Delete auth
 		if auth != nil {
-			if _, err = handleNasResponse(cl.DeleteIscsiAuthIdId(ctx, auth.ID)); err != nil {
+			if _, err = handleNasResponse(cs.truenasClient.DeleteIscsiAuthIdId(ctx, auth.ID)); err != nil {
 				return err
 			}
 		}
 	}
 
 	// Lookup extent
-	extent, err := cs.getISCSIExtentByName(ctx, cl, targetName)
+	extent, err := cs.getISCSIExtentByName(ctx, targetName)
 	if err != nil {
 		return err
 	}
 
 	if extent != nil {
 		// Delete extent
-		if _, err := handleNasResponse(cl.DeleteIscsiExtentIdId(ctx, extent.ID, TruenasOapi.IscsiExtentDelete{})); err != nil {
+		if _, err := handleNasResponse(cs.truenasClient.DeleteIscsiExtentIdId(ctx, extent.ID, TruenasOapi.IscsiExtentDelete{})); err != nil {
 			return status.Errorf(codes.Unavailable, "Error during call to Nas: %+v", err)
 		}
 	}
@@ -260,9 +260,9 @@ type iscsiExtent struct {
 	Disk string `json:"disk"`
 }
 
-func (cs *server) getISCSIExtentByName(ctx context.Context, cl *TruenasOapi.Client, name string) (ret *iscsiExtent, err error) {
+func (cs *Backend) getISCSIExtentByName(ctx context.Context, name string) (ret *iscsiExtent, err error) {
 	var extentresp []byte
-	if extentresp, err = handleNasResponse(cl.GetIscsiExtent(ctx, &TruenasOapi.GetIscsiExtentParams{}, truenasOapiFilter("name", name))); err != nil {
+	if extentresp, err = handleNasResponse(cs.truenasClient.GetIscsiExtent(ctx, &TruenasOapi.GetIscsiExtentParams{}, truenasOapiFilter("name", name))); err != nil {
 		return
 	}
 
@@ -295,9 +295,9 @@ type iscsiTarget struct {
 	Name *string `json:"name,omitempty"`
 }
 
-func (cs *server) getISCSITargetByName(ctx context.Context, cl *TruenasOapi.Client, name string) (ret *iscsiTarget, err error) {
+func (cs *Backend) getISCSITargetByName(ctx context.Context, name string) (ret *iscsiTarget, err error) {
 	var targetresp []byte
-	if targetresp, err = handleNasResponse(cl.GetIscsiTarget(ctx, &TruenasOapi.GetIscsiTargetParams{}, truenasOapiFilter("name", name))); err != nil {
+	if targetresp, err = handleNasResponse(cs.truenasClient.GetIscsiTarget(ctx, &TruenasOapi.GetIscsiTargetParams{}, truenasOapiFilter("name", name))); err != nil {
 		return
 	}
 
@@ -325,7 +325,7 @@ type iscsiAuth struct {
 	TruenasOapi.IscsiAuthCreate0
 }
 
-func (cs *server) getIscsiAuthByTarget(ctx context.Context, cl *TruenasOapi.Client, target *iscsiTarget) (ret *iscsiAuth, err error) {
+func (cs *Backend) getIscsiAuthByTarget(ctx context.Context, target *iscsiTarget) (ret *iscsiAuth, err error) {
 	if len(target.Groups) > 1 {
 		err = status.Errorf(codes.Unavailable, "Unexpected result: too many groups assigned: %+v", target)
 
@@ -337,7 +337,7 @@ func (cs *server) getIscsiAuthByTarget(ctx context.Context, cl *TruenasOapi.Clie
 	}
 
 	var authresp []byte
-	if authresp, err = handleNasResponse(cl.GetIscsiAuth(ctx, &TruenasOapi.GetIscsiAuthParams{}, truenasOapiFilter("tag", fmt.Sprintf("%d", *target.Groups[0].Auth)))); err != nil {
+	if authresp, err = handleNasResponse(cs.truenasClient.GetIscsiAuth(ctx, &TruenasOapi.GetIscsiAuthParams{}, truenasOapiFilter("tag", fmt.Sprintf("%d", *target.Groups[0].Auth)))); err != nil {
 		return
 	}
 
@@ -361,9 +361,9 @@ func (cs *server) getIscsiAuthByTarget(ctx context.Context, cl *TruenasOapi.Clie
 	return
 }
 
-func (cs *server) getIscsiAuthByUser(ctx context.Context, cl *TruenasOapi.Client, user string) (ret *iscsiAuth, err error) {
+func (cs *Backend) getIscsiAuthByUser(ctx context.Context, user string) (ret *iscsiAuth, err error) {
 	var authresp []byte
-	if authresp, err = handleNasResponse(cl.GetIscsiAuth(ctx, &TruenasOapi.GetIscsiAuthParams{}, truenasOapiFilter("user", user))); err != nil {
+	if authresp, err = handleNasResponse(cs.truenasClient.GetIscsiAuth(ctx, &TruenasOapi.GetIscsiAuthParams{}, truenasOapiFilter("user", user))); err != nil {
 		return
 	}
 

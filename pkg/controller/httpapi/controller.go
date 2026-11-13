@@ -1,8 +1,9 @@
-package controller
+package httpapi
 
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,8 +29,12 @@ const (
 	retainedKey = "RETAINED"
 )
 
-type server struct {
-	config config.CSIConfiguration
+// Backend implements csi.ControllerServer using the TrueNAS API.
+// Each instance holds a single NAS config and a pre-created API client.
+type Backend struct {
+	name          string
+	config        *config.FreeNAS
+	truenasClient *TruenasOapi.Client
 
 	csi.UnimplementedControllerServer
 }
@@ -38,7 +43,24 @@ var (
 	errVolumecapabilititesChanged = status.Error(codes.InvalidArgument, "Volume capabilities may have changed")
 )
 
-func (cs *server) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
+// New creates a TrueNAS API-based ControllerServer for a given NAS.
+func New(name string, cfg *config.FreeNAS) (*Backend, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("NAS configuration is empty")
+	}
+
+	cl, err := newTruenasOapiClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Backend{
+		name:          name,
+		config:        cfg,
+		truenasClient: cl,
+	}, nil
+}
+
+func (cs *Backend) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	if req.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "No name specified")
 	}
@@ -49,25 +71,15 @@ func (cs *server) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 		return nil, status.Error(codes.InvalidArgument, "No VolumeCapabilities specified")
 	}
 
-	nasName := req.Parameters[config.NasSelector]
-	if nasName == "" {
-		nasName = "default"
-	}
-	nas := cs.config[nasName]
-	if nas == nil {
-		return nil, status.Errorf(codes.Unavailable, "No nas found with name %q", nasName)
-	}
-
-	cl, err := newTruenasOapiClient(nas)
-	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "creating TruenasOapi client failed for %q", nasName)
+	if req.GetVolumeContentSource() != nil {
+		return nil, status.Error(codes.InvalidArgument, "volume content source is not supported")
 	}
 
 	configName := req.Parameters[config.ConfigSelector]
 	if configName == "" {
 		configName = "default"
 	}
-	cfg := nas.Configurations[configName]
+	cfg := cs.config.Configurations[configName]
 	if cfg == nil {
 		return nil, status.Errorf(codes.Unavailable, "No configuration found with name %q", configName)
 	}
@@ -158,7 +170,7 @@ func (cs *server) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 		return nil, status.Error(codes.InvalidArgument, "Invalid VolumeCapabilities requested")
 	}
 
-	createresp, err := cl.PostPoolDataset(ctx, create)
+	createresp, err := cs.truenasClient.PostPoolDataset(ctx, create)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "failed provisioning %q: %+v", req.Name, err)
 	}
@@ -167,7 +179,7 @@ func (cs *server) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 
 	if createresp.StatusCode != 200 {
 		// Create failed due to conflict or other errors
-		ds, err := cs.getDataset(ctx, cl, dataset)
+		ds, err := cs.getDataset(ctx, dataset)
 		if err != nil {
 			return nil, status.Errorf(codes.Unavailable, "failed querying existing dataset %q: %+v", dataset, err)
 		}
@@ -203,7 +215,7 @@ func (cs *server) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 	if filesystem && !volume {
 		// Set permissions to world-writable
 		mode := "0777"
-		if _, err = handleNasResponse(cl.PostPoolDatasetIdIdPermission(ctx, dataset, TruenasOapi.PoolDatasetPermission1{
+		if _, err = handleNasResponse(cs.truenasClient.PostPoolDatasetIdIdPermission(ctx, dataset, TruenasOapi.PoolDatasetPermission1{
 			Acl:  &[]map[string]interface{}{},
 			Mode: &mode,
 		})); err != nil {
@@ -215,9 +227,9 @@ func (cs *server) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 
 	switch {
 	case volume:
-		volumeContext, err = cs.createISCSIVolume(ctx, cl, cfg.ISCSI, req.Name, dataset, datasetName)
+		volumeContext, err = cs.createISCSIVolume(ctx, cfg.ISCSI, req.Name, dataset, datasetName)
 	case filesystem:
-		volumeContext, err = cs.createNFSVolume(ctx, cl, cfg.NFS, req.Name, dataset)
+		volumeContext, err = cs.createNFSVolume(ctx, cfg.NFS, req.Name, dataset)
 	}
 
 	if err != nil {
@@ -226,7 +238,7 @@ func (cs *server) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 
 	serialized, _ := volumecontext.Base64Serializer().Serialize(volumeContext)
 
-	volumeid := fmt.Sprintf("%s:%s", nas.Name(), dataset)
+	volumeid := fmt.Sprintf("%s:%s", cs.name, dataset)
 
 	return &csi.CreateVolumeResponse{
 		Volume: &csi.Volume{
@@ -239,41 +251,36 @@ func (cs *server) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest
 	}, nil
 }
 
-func (cs *server) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+func (cs *Backend) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "No VolumeId specified")
 	}
 
 	// from here req is not null
 
-	nas, dataset, err := cs.parsevolumeid(req.VolumeId)
+	dataset, err := cs.parsevolumeid(req.VolumeId)
 	if err != nil {
 		return &csi.DeleteVolumeResponse{}, nil
 	}
 
-	cl, err := newTruenasOapiClient(nas)
-	if err != nil {
-		return nil, status.Error(codes.Unavailable, "creating FreenasOapi client failed")
-	}
-
 	var di *datasetInfo
-	if di, err = cs.getDataset(ctx, cl, dataset); err != nil {
+	if di, err = cs.getDataset(ctx, dataset); err != nil {
 		return nil, status.Errorf(codes.Unavailable, "Error querying dataset: %+v", err)
 	}
 	if di != nil {
-		dp := nas.GetDeletePolicyForRootDataset(path.Dir(dataset))
+		dp := cs.config.GetDeletePolicyForRootDataset(path.Dir(dataset))
 
 		switch di.Type {
 		case "FILESYSTEM":
-			err = cs.deleteNFSVolume(ctx, cl, di)
+			err = cs.deleteNFSVolume(ctx, di)
 		case "VOLUME":
-			err = cs.deleteISCSIVolume(ctx, cl, di)
+			err = cs.deleteISCSIVolume(ctx, di)
 		default:
 			err = status.Errorf(codes.InvalidArgument, "Received invalid response from NAS: %+v", di)
 		}
 
 		if err == nil {
-			err = cs.removeDataset(ctx, cl, di, dp)
+			err = cs.removeDataset(ctx, di, dp)
 		}
 	}
 
@@ -285,24 +292,19 @@ func (cs *server) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest
 }
 
 // ValidateVolumeCapabilities validates request.
-func (cs *server) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+func (cs *Backend) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
 	if len(req.VolumeCapabilities) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "No VolumeCapabilities specified")
 	}
 
 	// from here req is not null
 
-	nas, dataset, err := cs.parsevolumeid(req.VolumeId)
+	dataset, err := cs.parsevolumeid(req.VolumeId)
 	if err != nil {
 		return nil, err
 	}
 
-	cl, err := newTruenasOapiClient(nas)
-	if err != nil {
-		return nil, status.Error(codes.Unavailable, "creating FreenasOapi client failed")
-	}
-
-	di, err := cs.getDataset(ctx, cl, dataset)
+	di, err := cs.getDataset(ctx, dataset)
 	if err != nil {
 		return nil, err
 	}
@@ -335,24 +337,19 @@ func (cs *server) ValidateVolumeCapabilities(ctx context.Context, req *csi.Valid
 }
 
 // Expand volume
-func (cs *server) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+func (cs *Backend) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "No VolumeId specified")
 	}
 
 	// from here req is not null
 
-	nas, dataset, err := cs.parsevolumeid(req.VolumeId)
+	dataset, err := cs.parsevolumeid(req.VolumeId)
 	if err != nil {
 		return nil, err
 	}
 
-	cl, err := newTruenasOapiClient(nas)
-	if err != nil {
-		return nil, status.Error(codes.Unavailable, "creating FreenasOapi client failed")
-	}
-
-	di, err := cs.getDataset(ctx, cl, dataset)
+	di, err := cs.getDataset(ctx, dataset)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +384,7 @@ func (cs *server) ControllerExpandVolume(ctx context.Context, req *csi.Controlle
 		}
 
 		update.Refquota = &refquota
-		if !nas.GetSparseForRootDataset(path.Dir(dataset)) {
+		if !cs.config.GetSparseForRootDataset(path.Dir(dataset)) {
 			update.Refreservation = &refreservation
 		}
 
@@ -397,46 +394,11 @@ func (cs *server) ControllerExpandVolume(ctx context.Context, req *csi.Controlle
 		return nil, status.Errorf(codes.InvalidArgument, "Invalid dataset received from NAS: %+v", di)
 	}
 
-	if _, err = handleNasResponse(cl.PutPoolDatasetIdId(ctx, di.ID, update)); err != nil {
+	if _, err = handleNasResponse(cs.truenasClient.PutPoolDatasetIdId(ctx, di.ID, update)); err != nil {
 		return nil, err
 	}
 
 	return &csi.ControllerExpandVolumeResponse{CapacityBytes: capacity, NodeExpansionRequired: nodeExpansionRequired}, nil
-}
-
-func (cs *server) ControllerGetCapabilities(ctx context.Context, req *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
-	return &csi.ControllerGetCapabilitiesResponse{
-		Capabilities: []*csi.ControllerServiceCapability{
-			{
-				Type: &csi.ControllerServiceCapability_Rpc{
-					Rpc: &csi.ControllerServiceCapability_RPC{
-						Type: csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
-					},
-				},
-			},
-			{
-				Type: &csi.ControllerServiceCapability_Rpc{
-					Rpc: &csi.ControllerServiceCapability_RPC{
-						Type: csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
-					},
-				},
-			},
-			{
-				Type: &csi.ControllerServiceCapability_Rpc{
-					Rpc: &csi.ControllerServiceCapability_RPC{
-						Type: csi.ControllerServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER,
-					},
-				},
-			},
-		},
-	}, nil
-}
-
-// New returns a new csi.ControllerServer
-func New(cfg config.CSIConfiguration) csi.ControllerServer {
-	return &server{
-		config: cfg,
-	}
 }
 
 func newTruenasOapiClient(cfg *config.FreeNAS) (*TruenasOapi.Client, error) {
@@ -448,6 +410,18 @@ func newTruenasOapiClient(cfg *config.FreeNAS) (*TruenasOapi.Client, error) {
 
 			return nil
 		}),
+	}
+
+	if cfg.InsecureSkipVerify {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			// This is an explicit per-NAS opt-in for self-signed certificates.
+			InsecureSkipVerify: true,
+		}
+		opts = append(opts, TruenasOapi.WithHTTPClient(&http.Client{
+			Transport: transport,
+		}))
 	}
 
 	if cfg.APIKey != "" {
@@ -485,8 +459,8 @@ type datasetInfo struct {
 	Volsize  *int64
 }
 
-func (cs *server) getDataset(ctx context.Context, cl *TruenasOapi.Client, dataset string) (*datasetInfo, error) {
-	resp, err := cl.GetPoolDatasetIdId(ctx, dataset, &TruenasOapi.GetPoolDatasetIdIdParams{})
+func (cs *Backend) getDataset(ctx context.Context, dataset string) (*datasetInfo, error) {
+	resp, err := cs.truenasClient.GetPoolDatasetIdId(ctx, dataset, &TruenasOapi.GetPoolDatasetIdIdParams{})
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "Error during call to Nas: %+v", err)
 	}
@@ -539,14 +513,14 @@ func (cs *server) getDataset(ctx context.Context, cl *TruenasOapi.Client, datase
 }
 
 // removeDataset removes or annotates a given dataset
-func (cs *server) removeDataset(ctx context.Context, cl *TruenasOapi.Client, dataset *datasetInfo, dp config.DeletePolicy) error {
+func (cs *Backend) removeDataset(ctx context.Context, dataset *datasetInfo, dp config.DeletePolicy) error {
 	var err error
 
 	switch dp {
 	case config.DeletePolicyDelete:
 		recursive := true
 
-		_, err = handleNasResponse(cl.DeletePoolDatasetIdId(ctx, dataset.ID, TruenasOapi.PoolDatasetDelete1{Recursive: &recursive}))
+		_, err = handleNasResponse(cs.truenasClient.DeletePoolDatasetIdId(ctx, dataset.ID, TruenasOapi.PoolDatasetDelete1{Recursive: &recursive}))
 
 	case config.DeletePolicyRetain:
 		// For retain policy, annotate the dataset with a retain timestamp
@@ -558,7 +532,7 @@ func (cs *server) removeDataset(ctx context.Context, cl *TruenasOapi.Client, dat
 				comments = dataset.Comments + " " + comments
 			}
 
-			_, err = handleNasResponse(cl.PutPoolDatasetIdId(ctx, dataset.ID, TruenasOapi.PoolDatasetUpdate1{
+			_, err = handleNasResponse(cs.truenasClient.PutPoolDatasetIdId(ctx, dataset.ID, TruenasOapi.PoolDatasetUpdate1{
 				Comments: &comments,
 			}))
 		}
@@ -570,8 +544,8 @@ func (cs *server) removeDataset(ctx context.Context, cl *TruenasOapi.Client, dat
 	return err
 }
 
-func (cs *server) getTruenasProductType(ctx context.Context, cl *TruenasOapi.Client) (product_type string, err error) {
-	body, err := handleNasResponse(cl.GetSystemProductType(ctx))
+func (cs *Backend) getTruenasProductType(ctx context.Context) (product_type string, err error) {
+	body, err := handleNasResponse(cs.truenasClient.GetSystemProductType(ctx))
 	if err != nil {
 		return
 	}
@@ -629,7 +603,7 @@ func extractID(data []byte) (int, error) {
 	return *result.ID, nil
 }
 
-func (cs *server) parsevolumeid(volumeid string) (nas *config.FreeNAS, dataset string, err error) {
+func (cs *Backend) parsevolumeid(volumeid string) (dataset string, err error) {
 	if volumeid == "" {
 		err = status.Errorf(codes.InvalidArgument, "VolumeId not provided")
 		return
@@ -639,13 +613,6 @@ func (cs *server) parsevolumeid(volumeid string) (nas *config.FreeNAS, dataset s
 
 	if len(parts) != 2 {
 		err = status.Errorf(codes.NotFound, "Invalid VolumeId received: %s", volumeid)
-		return
-	}
-
-	nas = cs.config[parts[0]]
-
-	if nas == nil {
-		err = status.Errorf(codes.Unavailable, "NAS %s not found", parts[0])
 		return
 	}
 
