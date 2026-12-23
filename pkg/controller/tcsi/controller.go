@@ -1,7 +1,8 @@
-package csiurl
+package tcsi
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"fmt"
 	"strings"
@@ -9,7 +10,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dravanet/truenas-csi/pkg/csi"
@@ -26,34 +26,21 @@ type Backend struct {
 	prefix string
 }
 
-// apiKeyUnaryInterceptor attaches the TrueNAS API key to every outgoing
-// controller request.
-func apiKeyUnaryInterceptor(apiKey string) grpc.UnaryClientInterceptor {
-	return func(
-		ctx context.Context,
-		method string,
-		req, reply interface{},
-		cc *grpc.ClientConn,
-		invoker grpc.UnaryInvoker,
-		opts ...grpc.CallOption,
-	) error {
-		ctx = metadata.AppendToOutgoingContext(
-			ctx, "authorization", "Bearer "+apiKey,
-		)
-
-		return invoker(ctx, method, req, reply, cc, opts...)
-	}
-}
-
-// New creates a backend for the given remote TrueNAS CSI controller address.
+// New creates a backend for the given remote TrueNAS TCSI controller address.
 // prefix is the NAS routing key added to and stripped from volume and
-// snapshot ids.
-func New(address, prefix, apiKey string, insecureSkipVerify bool) (*Backend, error) {
+// snapshot ids. privateKey is the NAS signing key used for every forwarded
+// request.
+func New(address, prefix string, privateKey ed25519.PrivateKey, insecureSkipVerify bool) (*Backend, error) {
 	if prefix == "" || strings.ContainsRune(prefix, ':') {
 		return nil, fmt.Errorf(
 			"prefix %q is invalid: must be non-empty and must not contain ':'",
 			prefix,
 		)
+	}
+
+	signer, err := newRequestSigner(privateKey)
+	if err != nil {
+		return nil, err
 	}
 
 	target, err := parseAddress(address)
@@ -75,7 +62,7 @@ func New(address, prefix, apiKey string, insecureSkipVerify bool) (*Backend, err
 	conn, err := grpc.NewClient(
 		target.address,
 		grpc.WithTransportCredentials(transportCredentials),
-		grpc.WithUnaryInterceptor(apiKeyUnaryInterceptor(apiKey)),
+		grpc.WithUnaryInterceptor(signer.unaryInterceptor()),
 	)
 	if err != nil {
 		return nil, err

@@ -1,4 +1,4 @@
-package csiurl
+package tcsi
 
 import "strings"
 

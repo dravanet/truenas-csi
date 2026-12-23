@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"fmt"
 	"strings"
 )
@@ -9,8 +11,9 @@ import (
 type CSIConfiguration map[string]*FreeNAS
 
 const (
-	NasSelector    = "truenas-csi.dravanet.net/nas"
-	ConfigSelector = "truenas-csi.dravanet.net/config"
+	NasSelector          = "truenas-csi.dravanet.net/nas"
+	ConfigSelector       = "truenas-csi.dravanet.net/config"
+	DefaultConfiguration = "default"
 )
 
 // FreeNAS API access parameters
@@ -24,16 +27,20 @@ type FreeNAS struct {
 	// TrueNAS Core : ApiKey
 	APIKey string `yaml:"apikey,omitempty"`
 
-	// CSIURL, when set, makes the controller forward all controller requests
+	// PrivateKey is the base64-encoded raw 32-byte Ed25519 seed used to sign
+	// requests sent through tcsi. It is required when tcsiaddress is set.
+	PrivateKey string `yaml:"privatekey,omitempty"`
+
+	// TCSIAddress, when set, makes the controller forward all controller requests
 	// for this NAS to another instance of this driver, normally the embedded
-	// TrueNAS CSI controller in middlewared, instead of using the TrueNAS API.
+	// TrueNAS TCSI controller in middlewared, instead of using the TrueNAS API.
 	// The remote must use the same NAS key and return this driver's volume
 	// context. The grpcs://, https:// and tls:// schemes enable TLS; other
 	// supported forms use plaintext.
-	CSIURL string `yaml:"csiurl,omitempty"`
+	TCSIAddress string `yaml:"tcsiaddress,omitempty"`
 
 	// InsecureSkipVerify disables TLS certificate verification for this NAS.
-	// It applies to HTTPS apiurl and TLS csiurl connections.
+	// It applies to HTTPS apiurl and TLS tcsiaddress connections.
 	InsecureSkipVerify bool `yaml:"insecureSkipVerify,omitempty"`
 
 	// NFS holds global nfs configuration
@@ -46,6 +53,7 @@ type FreeNAS struct {
 
 	name                  string
 	rootDsToConfiguration map[string]*Configuration
+	privateKey            ed25519.PrivateKey
 }
 
 // Name return NAS configuration's name
@@ -120,8 +128,31 @@ func (cfg *CSIConfiguration) Validate() error {
 // - performs uniqueness check among RootDatasets
 func (nas *FreeNAS) Validate() error {
 	nas.rootDsToConfiguration = make(map[string]*Configuration)
+	nas.privateKey = nil
+	if nas.PrivateKey != "" {
+		key, err := parsePrivateKey(nas.PrivateKey)
+		if err != nil {
+			return fmt.Errorf("invalid privatekey: %w", err)
+		}
+		nas.privateKey = key
+	}
 
-	for _, cfg := range nas.Configurations {
+	if strings.TrimSpace(nas.TCSIAddress) != "" {
+		if nas.PrivateKey == "" {
+			return fmt.Errorf("privatekey is required for tcsiaddress")
+		}
+		// The remote middleware owns configurations and all per-configuration
+		// settings when tcsiaddress is used.
+		return nil
+	}
+
+	for name, cfg := range nas.Configurations {
+		if cfg == nil {
+			return fmt.Errorf("configuration %q is empty", name)
+		}
+		if strings.TrimSpace(cfg.Dataset) == "" {
+			return fmt.Errorf("configuration %q: dataset is required", name)
+		}
 		if _, ok := nas.rootDsToConfiguration[cfg.Dataset]; ok {
 			return fmt.Errorf("RootDataset \"%s\" is duplicated in configuration", cfg.Dataset)
 		}
@@ -150,6 +181,23 @@ func (cfg *FreeNAS) GetDeletePolicyForRootDataset(rootds string) DeletePolicy {
 
 func (cfg *FreeNAS) GetSparseForRootDataset(rootds string) bool {
 	return cfg.rootDsToConfiguration[rootds].Sparse
+}
+
+// SigningKey returns the parsed Ed25519 private key for tcsi.
+func (nas *FreeNAS) SigningKey() ed25519.PrivateKey {
+	return nas.privateKey
+}
+
+func parsePrivateKey(value string) (ed25519.PrivateKey, error) {
+	raw, err := base64.StdEncoding.Strict().DecodeString(value)
+	if err != nil || len(raw) != ed25519.SeedSize ||
+		base64.StdEncoding.EncodeToString(raw) != value {
+		return nil, fmt.Errorf(
+			"must be canonical base64 encoding of a 32-byte Ed25519 key",
+		)
+	}
+
+	return ed25519.NewKeyFromSeed(raw), nil
 }
 
 func verifyDeletePolicy(c *Configuration) error {

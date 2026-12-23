@@ -10,8 +10,8 @@ import (
 	status "google.golang.org/grpc/status"
 
 	"github.com/dravanet/truenas-csi/pkg/config"
-	"github.com/dravanet/truenas-csi/pkg/controller/csiurl"
 	"github.com/dravanet/truenas-csi/pkg/controller/httpapi"
+	"github.com/dravanet/truenas-csi/pkg/controller/tcsi"
 	"github.com/dravanet/truenas-csi/pkg/csi"
 )
 
@@ -20,7 +20,7 @@ const defaultNASName = "default"
 type nasBackendFactory func(string, *config.FreeNAS) (csi.ControllerServer, error)
 
 // router implements csi.ControllerServer. Each configured NAS is backed by
-// either a TrueNAS API controller or a remote CSI endpoint.
+// either a TrueNAS API controller or a remote TCSI endpoint.
 //
 // nases is populated during construction and is read-only afterwards, so
 // requests may be served concurrently without locking.
@@ -32,7 +32,7 @@ type router struct {
 
 // New returns a new csi.ControllerServer.
 //
-// NAS entries with csiurl set are served by the CSI endpoint backend; all
+// NAS entries with tcsiaddress set are served by the TCSI backend; all
 // other NAS entries use the legacy TrueNAS API implementation.
 func New(cfg config.CSIConfiguration) (csi.ControllerServer, error) {
 	return newRouter(cfg)
@@ -46,36 +46,43 @@ func newNASBackend(name string, nas *config.FreeNAS) (csi.ControllerServer, erro
 	if nas == nil {
 		return nil, fmt.Errorf("NAS %q: configuration is empty", name)
 	}
-	if nas.APIKey == "" {
-		return nil, fmt.Errorf("NAS %q: apikey is required", name)
-	}
 
-	csiAddress := strings.TrimSpace(nas.CSIURL)
+	csiAddress := strings.TrimSpace(nas.TCSIAddress)
 	apiURL := strings.TrimSpace(nas.APIUrl)
 
 	switch {
 	case csiAddress != "":
 		if apiURL != "" {
 			log.Printf(
-				"NAS %q: both csiurl and apiurl are set; "+
-					"using csiurl",
+				"NAS %q: both tcsiaddress and apiurl are set; "+
+					"using tcsiaddress",
 				name,
 			)
 		}
+		privateKey := nas.SigningKey()
+		if len(privateKey) == 0 {
+			return nil, fmt.Errorf(
+				"NAS %q: privatekey is required for tcsiaddress", name,
+			)
+		}
 
-		backend, err := csiurl.New(
-			csiAddress, name, nas.APIKey, nas.InsecureSkipVerify,
+		backend, err := tcsi.New(
+			csiAddress, name, privateKey,
+			nas.InsecureSkipVerify,
 		)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("NAS %q: %w", name, err)
 		}
 
 		return backend, nil
 	case apiURL != "":
+		if nas.APIKey == "" {
+			return nil, fmt.Errorf("NAS %q: apikey is required", name)
+		}
 		return httpapi.New(name, nas)
 	default:
 		return nil, fmt.Errorf(
-			"NAS %q: one of apiurl or csiurl is required", name,
+			"NAS %q: one of apiurl or tcsiaddress is required", name,
 		)
 	}
 }

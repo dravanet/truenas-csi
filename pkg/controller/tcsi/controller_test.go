@@ -1,4 +1,4 @@
-package csiurl
+package tcsi
 
 import (
 	"context"
@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/dravanet/truenas-csi/pkg/csi"
 )
@@ -37,43 +38,49 @@ type testServer struct {
 	lastCreateSnapshot *csi.CreateSnapshotRequest
 	lastDeleteSnapshot *csi.DeleteSnapshotRequest
 
-	authorizations []string
+	lastMD metadata.MD
+}
+
+func captureMetadata(ctx context.Context) metadata.MD {
+	md, _ := metadata.FromIncomingContext(ctx)
+	return md
 }
 
 func (s *testServer) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	s.createRequests++
 	s.lastCreate = req
-
-	if md, ok := metadata.FromIncomingContext(ctx); ok {
-		s.authorizations = append(s.authorizations, md.Get("authorization")...)
-	}
+	s.lastMD = captureMetadata(ctx)
 
 	return &csi.CreateVolumeResponse{
 		Volume: &csi.Volume{VolumeId: "tank/csi/restored"},
 	}, nil
 }
 
-func (s *testServer) DeleteVolume(_ context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+func (s *testServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
 	s.deleteRequests++
 	s.lastDelete = req
+	s.lastMD = captureMetadata(ctx)
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
-func (s *testServer) ValidateVolumeCapabilities(_ context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+func (s *testServer) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
 	s.validateRequests++
 	s.lastValidate = req
+	s.lastMD = captureMetadata(ctx)
 	return &csi.ValidateVolumeCapabilitiesResponse{}, nil
 }
 
-func (s *testServer) ControllerExpandVolume(_ context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+func (s *testServer) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
 	s.expandRequests++
 	s.lastExpand = req
+	s.lastMD = captureMetadata(ctx)
 	return &csi.ControllerExpandVolumeResponse{}, nil
 }
 
-func (s *testServer) CreateSnapshot(_ context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+func (s *testServer) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	s.createSnapshotRequests++
 	s.lastCreateSnapshot = req
+	s.lastMD = captureMetadata(ctx)
 	return &csi.CreateSnapshotResponse{
 		Snapshot: &csi.Snapshot{
 			SnapshotId:     req.GetSourceVolumeId() + "@snap",
@@ -82,9 +89,10 @@ func (s *testServer) CreateSnapshot(_ context.Context, req *csi.CreateSnapshotRe
 	}, nil
 }
 
-func (s *testServer) DeleteSnapshot(_ context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
+func (s *testServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
 	s.deleteSnapshotRequests++
 	s.lastDeleteSnapshot = req
+	s.lastMD = captureMetadata(ctx)
 	return &csi.DeleteSnapshotResponse{}, nil
 }
 
@@ -107,49 +115,10 @@ func startTestServer(t *testing.T) (*testServer, string) {
 	return backendServer, lis.Addr().String()
 }
 
-func TestAPIKeyUnaryInterceptor(t *testing.T) {
-	interceptor := apiKeyUnaryInterceptor("1-secret")
-	called := false
-
-	err := interceptor(
-		context.Background(),
-		"/csi.v1.Controller/CreateVolume",
-		nil,
-		nil,
-		nil,
-		func(
-			ctx context.Context,
-			method string,
-			req, reply interface{},
-			cc *grpc.ClientConn,
-			opts ...grpc.CallOption,
-		) error {
-			called = true
-
-			md, ok := metadata.FromOutgoingContext(ctx)
-			if !ok {
-				t.Fatal("missing outgoing metadata")
-			}
-			if got := md.Get("authorization"); len(got) != 1 ||
-				got[0] != "Bearer 1-secret" {
-				t.Fatalf("unexpected authorization metadata: %v", got)
-			}
-
-			return nil
-		},
-	)
-	if err != nil {
-		t.Fatalf("interceptor failed: %v", err)
-	}
-	if !called {
-		t.Fatal("invoker was not called")
-	}
-}
-
 func TestBackendTranslatesCreateVolume(t *testing.T) {
 	backendServer, address := startTestServer(t)
 
-	backend, err := New(address, "remote", "1-secret", false)
+	backend, err := New(address, "remote", testSigningKey(), false)
 	if err != nil {
 		t.Fatalf("failed creating backend: %v", err)
 	}
@@ -167,7 +136,7 @@ func TestBackendTranslatesCreateVolume(t *testing.T) {
 
 	resp, err := backend.CreateVolume(context.Background(), req)
 	if err != nil {
-		t.Fatalf("CreateVolume through csiurl failed: %v", err)
+		t.Fatalf("CreateVolume through TCSI failed: %v", err)
 	}
 
 	if got := backendServer.lastCreate.GetVolumeContentSource().GetSnapshot().GetSnapshotId(); got != "tank/csi/source@snap" {
@@ -182,16 +151,19 @@ func TestBackendTranslatesCreateVolume(t *testing.T) {
 	if backendServer.createRequests != 1 {
 		t.Fatalf("unexpected request count: %d", backendServer.createRequests)
 	}
-	if len(backendServer.authorizations) != 1 ||
-		backendServer.authorizations[0] != "Bearer 1-secret" {
-		t.Fatalf("unexpected authorization metadata: %v", backendServer.authorizations)
-	}
+	verifyMetadata(
+		t,
+		"/csi.v1.Controller/CreateVolume",
+		backendServer.lastCreate,
+		backendServer.lastMD,
+		publicKeyForSeed(testSeed0),
+	)
 }
 
 func TestBackendTranslatesVolumeIDs(t *testing.T) {
 	backendServer, address := startTestServer(t)
 
-	backend, err := New(address, "remote", "1-secret", false)
+	backend, err := New(address, "remote", testSigningKey(), false)
 	if err != nil {
 		t.Fatalf("failed creating backend: %v", err)
 	}
@@ -200,7 +172,7 @@ func TestBackendTranslatesVolumeIDs(t *testing.T) {
 
 	deleteReq := &csi.DeleteVolumeRequest{VolumeId: "remote:tank/csi/x"}
 	if _, err := backend.DeleteVolume(ctx, deleteReq); err != nil {
-		t.Fatalf("DeleteVolume through csiurl failed: %v", err)
+		t.Fatalf("DeleteVolume through TCSI failed: %v", err)
 	}
 	if got := backendServer.lastDelete.GetVolumeId(); got != "tank/csi/x" {
 		t.Fatalf("unexpected forwarded volume id: %q", got)
@@ -213,7 +185,7 @@ func TestBackendTranslatesVolumeIDs(t *testing.T) {
 		VolumeId: "remote:tank/csi/x",
 	}
 	if _, err := backend.ValidateVolumeCapabilities(ctx, validateReq); err != nil {
-		t.Fatalf("ValidateVolumeCapabilities through csiurl failed: %v", err)
+		t.Fatalf("ValidateVolumeCapabilities through TCSI failed: %v", err)
 	}
 	if got := backendServer.lastValidate.GetVolumeId(); got != "tank/csi/x" {
 		t.Fatalf("unexpected forwarded volume id: %q", got)
@@ -226,7 +198,7 @@ func TestBackendTranslatesVolumeIDs(t *testing.T) {
 		VolumeId: "remote:tank/csi/x",
 	}
 	if _, err := backend.ControllerExpandVolume(ctx, expandReq); err != nil {
-		t.Fatalf("ControllerExpandVolume through csiurl failed: %v", err)
+		t.Fatalf("ControllerExpandVolume through TCSI failed: %v", err)
 	}
 	if got := backendServer.lastExpand.GetVolumeId(); got != "tank/csi/x" {
 		t.Fatalf("unexpected forwarded volume id: %q", got)
@@ -249,7 +221,7 @@ func TestBackendTranslatesVolumeIDs(t *testing.T) {
 func TestBackendTranslatesSnapshotIDs(t *testing.T) {
 	backendServer, address := startTestServer(t)
 
-	backend, err := New(address, "remote", "1-secret", false)
+	backend, err := New(address, "remote", testSigningKey(), false)
 	if err != nil {
 		t.Fatalf("failed creating backend: %v", err)
 	}
@@ -260,7 +232,7 @@ func TestBackendTranslatesSnapshotIDs(t *testing.T) {
 	}
 	created, err := backend.CreateSnapshot(context.Background(), createReq)
 	if err != nil {
-		t.Fatalf("CreateSnapshot through csiurl failed: %v", err)
+		t.Fatalf("CreateSnapshot through TCSI failed: %v", err)
 	}
 	if got := backendServer.lastCreateSnapshot.GetSourceVolumeId(); got != "tank/csi/source" {
 		t.Fatalf("unexpected forwarded source volume id: %q", got)
@@ -279,7 +251,7 @@ func TestBackendTranslatesSnapshotIDs(t *testing.T) {
 		SnapshotId: "remote:tank/csi/source@snap",
 	}
 	if _, err := backend.DeleteSnapshot(context.Background(), deleteReq); err != nil {
-		t.Fatalf("DeleteSnapshot through csiurl failed: %v", err)
+		t.Fatalf("DeleteSnapshot through TCSI failed: %v", err)
 	}
 	if got := backendServer.lastDeleteSnapshot.GetSnapshotId(); got != "tank/csi/source@snap" {
 		t.Fatalf("unexpected forwarded snapshot id: %q", got)
@@ -304,7 +276,7 @@ func TestBackendTranslatesSnapshotIDs(t *testing.T) {
 
 func TestNewRejectsInvalidPrefix(t *testing.T) {
 	for _, prefix := range []string{"", "remote:nas"} {
-		if _, err := New("127.0.0.1:50051", prefix, "1-secret", false); err == nil {
+		if _, err := New("127.0.0.1:50051", prefix, testSigningKey(), false); err == nil {
 			t.Fatalf("expected an error for prefix %q", prefix)
 		}
 	}
@@ -376,7 +348,7 @@ func TestBackendForwardsOverTLS(t *testing.T) {
 	}()
 	defer server.Stop()
 
-	backend, err := New("grpcs://"+lis.Addr().String(), "remote", "1-secret", true)
+	backend, err := New("grpcs://"+lis.Addr().String(), "remote", testSigningKey(), true)
 	if err != nil {
 		t.Fatalf("failed creating TLS backend: %v", err)
 	}
@@ -424,4 +396,111 @@ func newTestCertificate(t *testing.T) tls.Certificate {
 		Certificate: [][]byte{der},
 		PrivateKey:  key,
 	}
+}
+
+func TestBackendSignsRequestsWithNASKey(t *testing.T) {
+	backendServer, address := startTestServer(t)
+
+	backend, err := New(address, "remote", testSigningKey(), false)
+	if err != nil {
+		t.Fatalf("failed creating backend: %v", err)
+	}
+
+	ctx := context.Background()
+	seenNonces := make(map[string]bool)
+	check := func(
+		method string,
+		request proto.Message,
+	) {
+		t.Helper()
+		verifyMetadata(
+			t, method, request, backendServer.lastMD,
+			publicKeyForSeed(testSeed0),
+		)
+		nonce := backendServer.lastMD.Get(metadataNonce)[0]
+		if seenNonces[nonce] {
+			t.Fatalf("nonce %q was reused", nonce)
+		}
+		seenNonces[nonce] = true
+	}
+
+	if _, err := backend.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name: "pvc-1",
+		Parameters: map[string]string{
+			"truenas-csi.dravanet.net/config": "default",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(
+		"/csi.v1.Controller/CreateVolume",
+		backendServer.lastCreate,
+	)
+
+	if _, err := backend.DeleteVolume(ctx, &csi.DeleteVolumeRequest{
+		VolumeId: "remote:tank/sparse/x",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(
+		"/csi.v1.Controller/DeleteVolume",
+		backendServer.lastDelete,
+	)
+
+	if _, err := backend.ValidateVolumeCapabilities(
+		ctx,
+		&csi.ValidateVolumeCapabilitiesRequest{
+			VolumeId: "remote:tank/sparse/x",
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	check(
+		"/csi.v1.Controller/ValidateVolumeCapabilities",
+		backendServer.lastValidate,
+	)
+
+	if _, err := backend.ControllerExpandVolume(
+		ctx,
+		&csi.ControllerExpandVolumeRequest{
+			VolumeId: "remote:tank/csi/x",
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	check(
+		"/csi.v1.Controller/ControllerExpandVolume",
+		backendServer.lastExpand,
+	)
+
+	if _, err := backend.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+		SourceVolumeId: "remote:tank/sparse/x",
+		Name:           "snap-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(
+		"/csi.v1.Controller/CreateSnapshot",
+		backendServer.lastCreateSnapshot,
+	)
+
+	if _, err := backend.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{
+		SnapshotId: "remote:tank/sparse/x@snap-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(
+		"/csi.v1.Controller/DeleteSnapshot",
+		backendServer.lastDeleteSnapshot,
+	)
+
+	if _, err := backend.DeleteVolume(ctx, &csi.DeleteVolumeRequest{
+		VolumeId: "remote:tank/unknown/x",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(
+		"/csi.v1.Controller/DeleteVolume",
+		backendServer.lastDelete,
+	)
 }

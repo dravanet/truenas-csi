@@ -1,0 +1,40 @@
+---
+# Controller requests for this NAS are forwarded to the TCSI endpoint exposed
+# by nginx on the TrueNAS UI port. The Go controller adds this NAS key as the
+# <nas>: volume/snapshot id prefix and strips it before forwarding, so the
+# remote only sees plain ZFS names. nginx routes /csi.v1.* over HTTP/2 to the
+# embedded controller in middlewared.
+#
+# The endpoint must be another instance of this driver, normally the embedded
+# TrueNAS TCSI controller in middlewared. It must return this driver's volume
+# context. The remote resolves configurations and datasets from each request.
+#
+# The NAS key must match the value of the truenas-csi.dravanet.net/nas
+# StorageClass parameter (or "default" when the parameter is omitted), and
+# must not contain ':'.
+default:
+  # Use https://192.168.111.91:443 (or grpcs:// / tls://) in production so
+  # responses and iSCSI credentials are protected by TLS. Signatures
+  # authenticate requests but do not encrypt traffic.
+  tcsiaddress: https://192.168.111.91:443
+  # Canonical padded base64 of the raw 32-byte Ed25519 private key seed whose
+  # public key is configured in middleware. This is the single signing key for
+  # all requests from this NAS; no configurations or dataset roots are needed.
+  # This is an example development key; generate your own (see "Generating
+  # signing keys" in README.md) and keep it in a Kubernetes Secret rather
+  # than a ConfigMap.
+  privatekey: "bh9KPJ0rflCBpsTws9leJ6jB9gtNfiOVjAofaz2eJHo="
+  # Disable TLS certificate verification for self-signed certificates.
+  # This also applies to an HTTPS apiurl. Defaults to false.
+  # insecureSkipVerify: true
+  #
+  # Accepted address forms:
+  #   host:port                 plaintext (development only)
+  #   dns:///host:port          plaintext (development only)
+  #   tcp://host:port           plaintext (development only)
+  #   grpc://host:port          plaintext (development only)
+  #   http://host:port          plaintext (development only)
+  #   grpcs://host:port         TLS
+  #   https://host:port         TLS
+  #   tls://host:port           TLS
+  #   unix:///path/to/csi.sock  plaintext (local only)

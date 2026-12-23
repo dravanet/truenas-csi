@@ -16,12 +16,22 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/dravanet/truenas-csi/pkg/config"
-	"github.com/dravanet/truenas-csi/pkg/controller/csiurl"
 	"github.com/dravanet/truenas-csi/pkg/controller/httpapi"
+	"github.com/dravanet/truenas-csi/pkg/controller/tcsi"
 	"github.com/dravanet/truenas-csi/pkg/csi"
 )
 
 var testCapabilities = []*csi.VolumeCapability{{}}
+
+const testPrivateKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+func validatedNAS(t *testing.T, nas *config.FreeNAS) *config.FreeNAS {
+	t.Helper()
+	if err := nas.Validate(); err != nil {
+		t.Fatalf("failed validating NAS configuration: %v", err)
+	}
+	return nas
+}
 
 type fakeBackend struct {
 	csi.UnimplementedControllerServer
@@ -102,8 +112,8 @@ func newTestRouter(t *testing.T) *testRouter {
 	cfg := config.CSIConfiguration{
 		"default": &config.FreeNAS{},
 		"local":   &config.FreeNAS{},
-		"remote":  &config.FreeNAS{CSIURL: "tcp://remote.example:50051"},
-		"other":   &config.FreeNAS{CSIURL: "other.example:50051"},
+		"remote":  &config.FreeNAS{TCSIAddress: "tcp://remote.example:50051"},
+		"other":   &config.FreeNAS{TCSIAddress: "other.example:50051"},
 	}
 
 	r, err := newRouterWithFactory(cfg, func(name string, _ *config.FreeNAS) (csi.ControllerServer, error) {
@@ -145,7 +155,7 @@ func TestRouterPopulatesNASMap(t *testing.T) {
 	}
 }
 
-func TestCreateVolumeRoutesToCSIURL(t *testing.T) {
+func TestCreateVolumeRoutesToTCSI(t *testing.T) {
 	r := newTestRouter(t)
 	req := &csi.CreateVolumeRequest{
 		Name: "pvc-1",
@@ -176,7 +186,7 @@ func TestCreateVolumeRoutesToCSIURL(t *testing.T) {
 	}
 }
 
-func TestCreateVolumeFromSnapshotRoutesToCSIURL(t *testing.T) {
+func TestCreateVolumeFromSnapshotRoutesToTCSI(t *testing.T) {
 	r := newTestRouter(t)
 	req := &csi.CreateVolumeRequest{
 		Name: "restored",
@@ -414,7 +424,7 @@ func TestControllerGetCapabilities(t *testing.T) {
 	}
 }
 
-func TestCreateSnapshotRoutesToCSIURL(t *testing.T) {
+func TestCreateSnapshotRoutesToTCSI(t *testing.T) {
 	r := newTestRouter(t)
 	req := &csi.CreateSnapshotRequest{
 		SourceVolumeId: "remote:tank/csi/x",
@@ -507,11 +517,11 @@ func TestDeleteSnapshotRoutesAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestCSIURLBackendsAreCreatedPerNAS(t *testing.T) {
+func TestTCSIAddressBackendsAreCreatedPerNAS(t *testing.T) {
 	r := newTestRouter(t)
 
 	if r.nases["remote"] == r.nases["other"] {
-		t.Fatal("csiurl backends were shared between NAS entries")
+		t.Fatal("TCSI backends were shared between NAS entries")
 	}
 	for name, backend := range r.backends {
 		if r.nases[name] != backend {
@@ -520,9 +530,9 @@ func TestCSIURLBackendsAreCreatedPerNAS(t *testing.T) {
 	}
 }
 
-func TestCSIURLClientCreationError(t *testing.T) {
+func TestTCSIAddressClientCreationError(t *testing.T) {
 	cfg := config.CSIConfiguration{
-		"remote": &config.FreeNAS{CSIURL: "remote.example:50051"},
+		"remote": &config.FreeNAS{TCSIAddress: "remote.example:50051"},
 	}
 
 	_, err := newRouterWithFactory(cfg, func(string, *config.FreeNAS) (csi.ControllerServer, error) {
@@ -548,19 +558,19 @@ func TestNewNASBackendSelectsImplementation(t *testing.T) {
 		t.Fatalf("unexpected local backend: %T", backend)
 	}
 
-	backend, err = newNASBackend("remote", &config.FreeNAS{
-		CSIURL: "tcp://remote.example:50051",
-		APIKey: "1-secret",
-	})
+	backend, err = newNASBackend("remote", validatedNAS(t, &config.FreeNAS{
+		TCSIAddress: "tcp://remote.example:50051",
+		PrivateKey:  testPrivateKey,
+	}))
 	if err != nil {
-		t.Fatalf("failed creating csiurl backend: %v", err)
+		t.Fatalf("failed creating TCSI backend: %v", err)
 	}
-	if _, ok := backend.(*csiurl.Backend); !ok {
-		t.Fatalf("unexpected csiurl backend: %T", backend)
+	if _, ok := backend.(*tcsi.Backend); !ok {
+		t.Fatalf("unexpected TCSI backend: %T", backend)
 	}
 }
 
-func TestNewNASBackendCSIURLUsesNASPrefix(t *testing.T) {
+func TestNewNASBackendTCSIAddressUsesNASPrefix(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed listening: %v", err)
@@ -574,12 +584,12 @@ func TestNewNASBackendCSIURLUsesNASPrefix(t *testing.T) {
 	}()
 	t.Cleanup(server.Stop)
 
-	backend, err := newNASBackend("remote", &config.FreeNAS{
-		CSIURL: lis.Addr().String(),
-		APIKey: "1-secret",
-	})
+	backend, err := newNASBackend("remote", validatedNAS(t, &config.FreeNAS{
+		TCSIAddress: lis.Addr().String(),
+		PrivateKey:  testPrivateKey,
+	}))
 	if err != nil {
-		t.Fatalf("failed creating csiurl backend: %v", err)
+		t.Fatalf("failed creating TCSI backend: %v", err)
 	}
 
 	resp, err := backend.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
@@ -605,24 +615,24 @@ func TestNewNASBackendCSIURLUsesNASPrefix(t *testing.T) {
 	}
 }
 
-func TestNewNASBackendPrefersCSIURL(t *testing.T) {
+func TestNewNASBackendPrefersTCSIAddress(t *testing.T) {
 	var output bytes.Buffer
 	oldOutput := log.Writer()
 	log.SetOutput(&output)
 	defer log.SetOutput(oldOutput)
 
-	backend, err := newNASBackend("remote", &config.FreeNAS{
-		APIUrl: "http://nas.example/api/v2.0",
-		CSIURL: "remote.example:50051",
-		APIKey: "1-secret",
-	})
+	backend, err := newNASBackend("remote", validatedNAS(t, &config.FreeNAS{
+		APIUrl:      "http://nas.example/api/v2.0",
+		TCSIAddress: "remote.example:50051",
+		PrivateKey:  testPrivateKey,
+	}))
 	if err != nil {
 		t.Fatalf("failed creating backend: %v", err)
 	}
-	if _, ok := backend.(*csiurl.Backend); !ok {
+	if _, ok := backend.(*tcsi.Backend); !ok {
 		t.Fatalf("unexpected backend: %T", backend)
 	}
-	if !strings.Contains(output.String(), "both csiurl and apiurl") {
+	if !strings.Contains(output.String(), "both tcsiaddress and apiurl") {
 		t.Fatalf("expected a precedence warning, got %q", output.String())
 	}
 }
@@ -634,21 +644,31 @@ func TestNewNASBackendRequiresAddress(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	if !strings.Contains(err.Error(), "one of apiurl or csiurl") {
+	if !strings.Contains(err.Error(), "one of apiurl or tcsiaddress") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
-func TestNewNASBackendRequiresAPIKey(t *testing.T) {
-	for name, nas := range map[string]*config.FreeNAS{
-		"legacy": {APIUrl: "http://nas.example/api/v2.0"},
-		"csiurl": {CSIURL: "remote.example:50051"},
-	} {
-		_, err := newNASBackend(name, nas)
+func TestNewNASBackendRequiresCredentials(t *testing.T) {
+	tests := map[string]struct {
+		nas      *config.FreeNAS
+		fragment string
+	}{
+		"legacy apikey": {
+			nas:      &config.FreeNAS{APIUrl: "http://nas.example/api/v2.0"},
+			fragment: "apikey",
+		},
+		"tcsiaddress privatekey": {
+			nas:      &config.FreeNAS{TCSIAddress: "remote.example:50051"},
+			fragment: "privatekey",
+		},
+	}
+	for name, test := range tests {
+		_, err := newNASBackend(name, test.nas)
 		if err == nil {
 			t.Fatalf("%s: expected an error", name)
 		}
-		if !strings.Contains(err.Error(), "apikey") {
+		if !strings.Contains(err.Error(), test.fragment) {
 			t.Fatalf("%s: unexpected error: %v", name, err)
 		}
 	}
@@ -684,7 +704,7 @@ func (b *concurrentBackend) ControllerGetCapabilities(_ context.Context, _ *csi.
 func TestConcurrentRequestsAreLockFree(t *testing.T) {
 	backend := &concurrentBackend{}
 	cfg := config.CSIConfiguration{
-		"remote": &config.FreeNAS{CSIURL: "remote.example:50051"},
+		"remote": &config.FreeNAS{TCSIAddress: "remote.example:50051"},
 	}
 
 	r, err := newRouterWithFactory(cfg, func(string, *config.FreeNAS) (csi.ControllerServer, error) {
