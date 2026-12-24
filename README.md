@@ -65,6 +65,48 @@ responses, so TLS is still required in production. A Go NAS key can only operate
 on remote configurations whose effective public key matches it; use separate NAS
 entries with different keys if a remote server uses different configuration keys.
 
+### Migrating from legacy `apiurl` configuration
+
+Migrate an existing legacy Go `controller.yml` offline:
+
+```sh
+truenas-csi migrate -config legacy-controller.yml -out-dir migrated
+```
+
+The command writes:
+
+- `<out-dir>/controller.yml` (mode `0600`): the Go TCSI configuration. Each NAS
+  keeps its name and `insecureSkipVerify`, gets a fresh `privatekey` and a
+  derived `tcsiaddress`; `apiurl`, `apikey`, `username`, `password`, `nfs`,
+  `iscsi`, and `configurations` are removed.
+- `<out-dir>/helm-values.yml` (mode `0600`): a Helm chart values fragment under
+  `controller:`. Each NAS has `tcsiaddress`, `privatekey`, optional
+  `insecureSkipVerify`, and `configurations` with the same configuration names
+  mapped to `null`; only the names are needed to create StorageClasses.
+- `<out-dir>/middleware/<nas>.yml` (mode `0600`): the matching flattened
+  middleware configuration for each NAS, containing `schemaVersion: 1`, the
+  matching `publickey`, and the legacy `nfs`, `iscsi`, and `configurations`
+  fields (including per-configuration overrides).
+
+The output directory and its `middleware` subdirectory are created with mode
+`0700`; an existing output directory is also tightened to `0700` when migration
+runs. All generated files are mode `0600`.
+
+The TCSI address is derived from `apiurl` by retaining the original scheme and
+host (including any explicit port) and stripping the API path, query, fragment,
+and user info. For example, `https://nas.example:8443/api/v2.0` becomes
+`https://nas.example:8443`, and `http://nas.example/api/v2.0` becomes
+`http://nas.example`. The scheme is preserved, so `http` remains plaintext;
+prefer migrating `https` URLs for production. Each NAS must derive a distinct
+endpoint, and legacy configuration is validated against the middleware's
+dataset, delete-policy, NFS, and iSCSI rules before any file is written.
+Configuration names must also be valid Helm/StorageClass DNS labels.
+
+Existing output files are not overwritten unless `-force` is given. Legacy API
+keys and passwords are not copied to any generated file or printed. Install the
+generated middleware file as `/data/truenas-csi/controller.yml` on the
+corresponding TrueNAS server and reload TCSI.
+
 `tcsiaddress` must point to another instance of this driver, normally the embedded TrueNAS TCSI controller in middlewared. The remote must return this driver's `b64` volume context; arbitrary CSI drivers will not work.
 
 The NAS key is the top-level YAML key and must match the value of the `truenas-csi.dravanet.net/nas` StorageClass parameter (or `default` when omitted). It must be non-empty and must not contain `:`. The key is the routing prefix: the Go controller adds `<nas>:` to `CreateVolume`/`CreateSnapshot` responses and strips it before forwarding other requests. The remote therefore only deals with plain ZFS names (`<dataset>` and `<dataset>@<snap>`).

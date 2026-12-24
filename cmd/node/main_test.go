@@ -2,8 +2,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/dravanet/truenas-csi/pkg/config"
+	"gopkg.in/yaml.v2"
 )
 
 func parseKeygenOutput(t *testing.T, output string) (string, string) {
@@ -68,7 +75,323 @@ func TestRunHelp(t *testing.T) {
 	if code := run([]string{"help"}, &output, &stderr); code != 0 {
 		t.Fatalf("run help returned %d", code)
 	}
-	if !strings.Contains(output.String(), "truenas-csi keygen") {
-		t.Fatalf("unexpected help output: %q", output.String())
+	for _, command := range []string{"truenas-csi keygen", "truenas-csi migrate"} {
+		if !strings.Contains(output.String(), command) {
+			t.Fatalf("help output does not contain %q: %q", command, output.String())
+		}
+	}
+}
+
+func TestMiddlewareFilename(t *testing.T) {
+	tests := map[string]string{
+		"default": "default.yml",
+		"nas/one": "nas%2Fone.yml",
+		`nas\one`: `nas%5Cone.yml`,
+		"..":      "...yml",
+	}
+	for input, want := range tests {
+		if got := middlewareFilename(input); got != want {
+			t.Errorf("middlewareFilename(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestRunMigrate(t *testing.T) {
+	tmp := t.TempDir()
+	inputPath := filepath.Join(tmp, "legacy.yml")
+	outDir := filepath.Join(tmp, "out")
+
+	legacy := `default:
+  apiurl: https://nas.example:8443/api/v2.0
+  apikey: legacy-api-secret
+  username: legacy-user
+  password: legacy-password
+  insecureSkipVerify: true
+  nfs:
+    server: nas.example
+    allowedhosts: []
+    allowednetworks: [10.0.0.0/8]
+  iscsi:
+    portal: nas.example:3260
+    portalid: 1
+    volblocksize: 16K
+  configurations:
+    default:
+      dataset: tank/csi
+      deletePolicy: delete
+    sparse:
+      dataset: tank/sparse
+      deletePolicy: retain
+      sparse: true
+`
+	if err := os.WriteFile(inputPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"migrate", "-config", inputPath, "-out-dir", outDir,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run migrate returned %d, stderr: %s", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr: %q", stderr.String())
+	}
+	for _, secret := range []string{"legacy-api-secret", "legacy-user", "legacy-password"} {
+		if strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
+			t.Fatalf("command output leaked legacy secret %q", secret)
+		}
+	}
+
+	goPath := filepath.Join(outDir, "controller.yml")
+	helmPath := filepath.Join(outDir, "helm-values.yml")
+	middlewareDir := filepath.Join(outDir, "middleware")
+	middlewarePath := filepath.Join(middlewareDir, "default.yml")
+	for _, path := range []string{goPath, helmPath, middlewarePath} {
+		if !strings.Contains(stdout.String(), "wrote "+path) {
+			t.Fatalf("stdout does not mention %s: %q", path, stdout.String())
+		}
+	}
+
+	for path, want := range map[string]os.FileMode{
+		outDir:         0o700,
+		middlewareDir:  0o700,
+		goPath:         0o600,
+		helmPath:       0o600,
+		middlewarePath: 0o600,
+	} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if info.Mode().Perm() != want {
+			t.Fatalf("%s mode = %o, want %o", path, info.Mode().Perm(), want)
+		}
+	}
+
+	goData, err := os.ReadFile(goPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var goConfig config.CSIConfiguration
+	if err := yaml.Unmarshal(goData, &goConfig); err != nil {
+		t.Fatalf("parse Go configuration: %v", err)
+	}
+	if err := goConfig.Validate(); err != nil {
+		t.Fatalf("invalid Go configuration: %v", err)
+	}
+	nas := goConfig["default"]
+	if nas == nil {
+		t.Fatal("default NAS missing from Go configuration")
+	}
+	if nas.TCSIAddress != "https://nas.example:8443" {
+		t.Fatalf("unexpected TCSI address: %q", nas.TCSIAddress)
+	}
+	if !nas.InsecureSkipVerify {
+		t.Fatal("insecureSkipVerify was not preserved")
+	}
+	if nas.APIUrl != "" || nas.APIKey != "" || nas.Username != "" || nas.Password != "" {
+		t.Fatalf("legacy fields were preserved: %+v", nas)
+	}
+	if len(nas.Configurations) != 0 || nas.NFS != nil || nas.ISCSI != nil {
+		t.Fatalf("legacy middleware fields were preserved on Go side: %+v", nas)
+	}
+	if strings.Contains(string(goData), "apiurl") || strings.Contains(string(goData), "legacy-api-secret") {
+		t.Fatalf("legacy data found in Go configuration: %s", goData)
+	}
+
+	helmData, err := os.ReadFile(helmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{
+		"apiurl",
+		"apikey",
+		"legacy-api-secret",
+		"legacy-password",
+		"dataset",
+		"deletePolicy",
+		"tank/csi",
+	} {
+		if strings.Contains(string(helmData), forbidden) {
+			t.Fatalf("unexpected data %q found in Helm values: %s", forbidden, helmData)
+		}
+	}
+	var helmValues struct {
+		Controller map[string]struct {
+			TCSIAddress        string                 `yaml:"tcsiaddress"`
+			PrivateKey         string                 `yaml:"privatekey"`
+			InsecureSkipVerify bool                   `yaml:"insecureSkipVerify"`
+			Configurations     map[string]interface{} `yaml:"configurations"`
+		} `yaml:"controller"`
+	}
+	if err := yaml.Unmarshal(helmData, &helmValues); err != nil {
+		t.Fatalf("parse Helm values: %v", err)
+	}
+	helmNAS, ok := helmValues.Controller["default"]
+	if !ok {
+		t.Fatalf("default NAS missing from Helm values: %s", helmData)
+	}
+	if helmNAS.TCSIAddress != "https://nas.example:8443" {
+		t.Fatalf("unexpected Helm TCSI address: %q", helmNAS.TCSIAddress)
+	}
+	if helmNAS.PrivateKey != nas.PrivateKey {
+		t.Fatal("Helm private key does not match Go private key")
+	}
+	if !helmNAS.InsecureSkipVerify {
+		t.Fatal("Helm insecureSkipVerify was not preserved")
+	}
+	if len(helmNAS.Configurations) != 2 {
+		t.Fatalf("unexpected Helm configurations: %v", helmNAS.Configurations)
+	}
+	for _, configName := range []string{"default", "sparse"} {
+		value, ok := helmNAS.Configurations[configName]
+		if !ok || value != nil {
+			t.Fatalf("Helm configuration %q = %#v, want null", configName, value)
+		}
+	}
+
+	middlewareData, err := os.ReadFile(middlewarePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"apiurl", "apikey", "legacy-api-secret", "legacy-password"} {
+		if strings.Contains(string(middlewareData), secret) {
+			t.Fatalf("legacy data %q found in middleware configuration: %s", secret, middlewareData)
+		}
+	}
+	var middleware struct {
+		SchemaVersion  int                              `yaml:"schemaVersion"`
+		PublicKey      string                           `yaml:"publickey"`
+		NFS            *config.NFS                      `yaml:"nfs"`
+		ISCSI          *config.ISCSI                    `yaml:"iscsi"`
+		Configurations map[string]*config.Configuration `yaml:"configurations"`
+	}
+	if err := yaml.Unmarshal(middlewareData, &middleware); err != nil {
+		t.Fatalf("parse middleware configuration: %v", err)
+	}
+	if middleware.SchemaVersion != 1 {
+		t.Fatalf("unexpected schemaVersion: %d", middleware.SchemaVersion)
+	}
+	if middleware.NFS == nil || middleware.NFS.Server != "nas.example" {
+		t.Fatalf("unexpected middleware NFS config: %+v", middleware.NFS)
+	}
+	if middleware.ISCSI == nil || middleware.ISCSI.Portal != "nas.example:3260" ||
+		middleware.ISCSI.PortalID != 1 || middleware.ISCSI.VolBlockSize != "16K" {
+		t.Fatalf("unexpected middleware iSCSI config: %+v", middleware.ISCSI)
+	}
+	if len(middleware.Configurations) != 2 {
+		t.Fatalf("unexpected middleware configurations: %+v", middleware.Configurations)
+	}
+	sparse := middleware.Configurations["sparse"]
+	if sparse == nil || sparse.Dataset != "tank/sparse" ||
+		sparse.DeletePolicy != config.DeletePolicyRetain || !sparse.Sparse {
+		t.Fatalf("unexpected sparse middleware configuration: %+v", sparse)
+	}
+
+	seed, err := base64.StdEncoding.DecodeString(nas.PrivateKey)
+	if err != nil {
+		t.Fatalf("decode private key: %v", err)
+	}
+	expectedPublic := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	if middleware.PublicKey != base64.StdEncoding.EncodeToString(expectedPublic) {
+		t.Fatal("middleware public key does not match Go private key")
+	}
+
+	// Existing output is protected unless -force is used.
+	var secondOutput, secondStderr bytes.Buffer
+	code = run([]string{
+		"migrate", "-config", inputPath, "-out-dir", outDir,
+	}, &secondOutput, &secondStderr)
+	if code != 1 {
+		t.Fatalf("expected exit code 1 for existing output, got %d", code)
+	}
+	if !strings.Contains(secondStderr.String(), "already exists") {
+		t.Fatalf("unexpected stderr: %q", secondStderr.String())
+	}
+
+	// -force rewrites outputs and tightens an existing output directory.
+	for _, path := range []string{outDir, middlewareDir} {
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(goPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var forceOutput, forceStderr bytes.Buffer
+	code = run([]string{
+		"migrate", "-config", inputPath, "-out-dir", outDir, "-force",
+	}, &forceOutput, &forceStderr)
+	if code != 0 {
+		t.Fatalf("run migrate -force returned %d, stderr: %s", code, forceStderr.String())
+	}
+	for path, want := range map[string]os.FileMode{
+		outDir:         0o700,
+		middlewareDir:  0o700,
+		goPath:         0o600,
+		helmPath:       0o600,
+		middlewarePath: 0o600,
+	} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s after -force: %v", path, err)
+		}
+		if info.Mode().Perm() != want {
+			t.Fatalf("%s mode after -force = %o, want %o", path, info.Mode().Perm(), want)
+		}
+	}
+}
+
+func TestRunMigrateRejectsInvalidArgs(t *testing.T) {
+	for _, args := range [][]string{
+		{"migrate"},
+		{"migrate", "-config", "config.yml"},
+		{"migrate", "-out-dir", "out"},
+		{"migrate", "-config", "config.yml", "-out-dir", "out", "extra"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Fatalf("run(%v) returned %d, want 2", args, code)
+		}
+		if !strings.Contains(stderr.String(), "usage: truenas-csi migrate") {
+			t.Fatalf("run(%v) stderr: %q", args, stderr.String())
+		}
+	}
+}
+
+func TestRunMigrateInputErrors(t *testing.T) {
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "out")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"migrate", "-config", filepath.Join(tmp, "missing.yml"), "-out-dir", outDir,
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("missing input returned %d, want 1", code)
+	}
+
+	inputPath := filepath.Join(tmp, "invalid.yml")
+	if err := os.WriteFile(inputPath, []byte(`default:
+  apiurl: http://nas.example/api/v2.0
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"migrate", "-config", inputPath, "-out-dir", outDir,
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("invalid config returned %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "configurations must not be empty") {
+		t.Fatalf("unexpected stderr: %q", stderr.String())
+	}
+	if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+		t.Fatalf("invalid migration created output directory: %v", err)
 	}
 }
