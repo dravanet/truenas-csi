@@ -3,6 +3,10 @@ package main
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	stdflag "flag"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -25,7 +29,65 @@ const (
 	tcpProto  = "tcp://"
 )
 
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  truenas-csi [flags]")
+	fmt.Fprintln(w, "  truenas-csi keygen")
+}
+
+func runKeygen(args []string, stdout, stderr io.Writer) int {
+	flags := stdflag.NewFlagSet("keygen", stdflag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() {
+		fmt.Fprintln(stderr, "usage: truenas-csi keygen")
+	}
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, stdflag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 {
+		flags.Usage()
+		return 2
+	}
+
+	privateKey, publicKey, err := config.GenerateKeyPair()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if _, err := fmt.Fprintf(
+		stdout,
+		"privatekey: %s\npublickey: %s\n",
+		privateKey,
+		publicKey,
+	); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "keygen":
+			return runKeygen(args[1:], stdout, stderr)
+		case "help":
+			printUsage(stdout)
+			return 0
+		}
+	}
+
+	return runServer()
+}
+
 func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runServer() int {
 	hostname, _ := os.Hostname()
 
 	csiEndpoint := flag.String("csi-endpoint", "unix:///csi/csi.sock", "CSI Endpoint address")
@@ -119,4 +181,6 @@ func main() {
 	csi.RegisterNodeServer(server, nodeServer)
 
 	server.Serve(lis)
+
+	return 0
 }

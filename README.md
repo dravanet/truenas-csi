@@ -45,16 +45,25 @@ For the legacy `apiurl` backend, `apikey` is required and is sent to the TrueNAS
 
 The Go `privatekey` and middleware `publickey` must be the matching halves of the same Ed25519 key pair. Each must be canonical padded base64 of the raw 32 bytes.
 
-With OpenSSL (the trailing 32 bytes of Ed25519 DER output are the raw key):
+Run the driver binary to generate a fresh Ed25519 key pair:
 
-```console
-$ openssl genpkey -algorithm ED25519 -out ed25519.pem
-$ privatekey=$(openssl pkey -in ed25519.pem -outform DER | tail -c 32 | base64 | tr -d '\n')
-$ publickey=$(openssl pkey -in ed25519.pem -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')
-$ printf 'privatekey: %s\npublickey: %s\n' "$privatekey" "$publickey"
+```sh
+truenas-csi keygen
 ```
 
-Put `privatekey` in the Go `truenas-config` and the corresponding `publickey` in middleware's `publickey` (or a matching per-configuration `publickey` override). Keep the private key secret; it authenticates requests but does not encrypt responses, so TLS is still required in production. A Go NAS key can only operate on remote configurations whose effective public key matches it; use separate NAS entries with different keys if a remote server uses different configuration keys.
+It prints the YAML fields directly to stdout:
+
+```yaml
+privatekey: <canonical-base64-32-byte-seed>
+publickey: <canonical-base64-32-byte-public-key>
+```
+
+Put `privatekey` in the Go `truenas-config` and the corresponding `publickey` in
+middleware's `publickey` (or a matching per-configuration `publickey` override).
+Keep the private key secret; it authenticates requests but does not encrypt
+responses, so TLS is still required in production. A Go NAS key can only operate
+on remote configurations whose effective public key matches it; use separate NAS
+entries with different keys if a remote server uses different configuration keys.
 
 `tcsiaddress` must point to another instance of this driver, normally the embedded TrueNAS TCSI controller in middlewared. The remote must return this driver's `b64` volume context; arbitrary CSI drivers will not work.
 
