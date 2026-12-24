@@ -54,7 +54,7 @@ $ publickey=$(openssl pkey -in ed25519.pem -pubout -outform DER | tail -c 32 | b
 $ printf 'privatekey: %s\npublickey: %s\n' "$privatekey" "$publickey"
 ```
 
-Put `privatekey` in the Go `truenas-config` and the corresponding `publickey` in middleware's `configuration.publickey` (or a matching per-configuration `publickey` override). Keep the private key secret; it authenticates requests but does not encrypt responses, so TLS is still required in production. A Go NAS key can only operate on remote configurations whose effective public key matches it; use separate NAS entries with different keys if a remote server uses different configuration keys.
+Put `privatekey` in the Go `truenas-config` and the corresponding `publickey` in middleware's `publickey` (or a matching per-configuration `publickey` override). Keep the private key secret; it authenticates requests but does not encrypt responses, so TLS is still required in production. A Go NAS key can only operate on remote configurations whose effective public key matches it; use separate NAS entries with different keys if a remote server uses different configuration keys.
 
 `tcsiaddress` must point to another instance of this driver, normally the embedded TrueNAS TCSI controller in middlewared. The remote must return this driver's `b64` volume context; arbitrary CSI drivers will not work.
 
