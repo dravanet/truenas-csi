@@ -242,10 +242,6 @@ func (r *router) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 }
 
 func (r *router) ControllerGetCapabilities(_ context.Context, _ *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
-	return controllerCapabilities(), nil
-}
-
-func controllerCapabilities() *csi.ControllerGetCapabilitiesResponse {
 	return &csi.ControllerGetCapabilitiesResponse{
 		Capabilities: []*csi.ControllerServiceCapability{
 			{
@@ -277,5 +273,5 @@ func controllerCapabilities() *csi.ControllerGetCapabilitiesResponse {
 				},
 			},
 		},
-	}
+	}, nil
 }
