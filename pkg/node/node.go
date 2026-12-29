@@ -198,12 +198,12 @@ func (ns *server) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolume
 	} else if stat.Mode&unix.S_IFBLK == unix.S_IFBLK {
 		dev, err := os.Open(req.VolumePath)
 		if err != nil {
-			return nil, status.Errorf(codes.Unavailable, "failed opening device %q: %s", dev, err)
+			return nil, status.Errorf(codes.Unavailable, "failed opening device %q: %s", req.VolumePath, err)
 		}
 		defer dev.Close()
 		size, err := dev.Seek(0, 2)
 		if err != nil {
-			return nil, status.Errorf(codes.Unavailable, "failed seeking to end of device %q: %s", dev, err)
+			return nil, status.Errorf(codes.Unavailable, "failed seeking to end of device %q: %s", req.VolumePath, err)
 		}
 
 		return &csi.NodeGetVolumeStatsResponse{
