@@ -26,7 +26,8 @@ A `truenas-config` has the structure:
 apikey: <api key>              # required for legacy apiurl only
 apiurl: <TrueNAS API URL>      # legacy backend
 tcsiaddress: <TCSI gRPC endpoint>   # TCSI backend; takes precedence over apiurl
-privatekey: <base64 key>       # required for tcsiaddress; raw 32-byte Ed25519 seed
+privatekeyalg: <algorithm>     # required with privatekey; ml-dsa-44, ml-dsa-65, or ml-dsa-87
+privatekey: <base64 key>       # required for tcsiaddress; canonical base64 of raw 32-byte seed
 insecureSkipVerify: [true|false]
 username: <legacy API user>
 password: <legacy API password>
@@ -39,31 +40,78 @@ configurations:               # legacy apiurl backend only
 
 Each NAS uses either the legacy TrueNAS API (`apiurl`) or the TCSI endpoint (`tcsiaddress`); at least one is required. If both are set, `tcsiaddress` wins, `apiurl` is ignored, and a warning is logged.
 
-For the legacy `apiurl` backend, `apikey` is required and is sent to the TrueNAS REST API; `username`/`password` are still accepted by the legacy API client but do not replace `apikey`. For the TCSI backend, `apikey` is not used. `privatekey` is required for `tcsiaddress` and is the canonical padded base64 encoding of a raw 32-byte Ed25519 private key seed. Each NAS has exactly one signing key; there are no per-configuration private keys on the client. Private keys are never sent to the remote.
+For the legacy `apiurl` backend, `apikey` is required and is sent to the TrueNAS REST API; `username`/`password` are still accepted by the legacy API client but do not replace `apikey`. For the TCSI backend, `apikey` is not used. `privatekey` is required for `tcsiaddress` and is the canonical padded base64 encoding of a raw 32-byte private key seed. `privatekeyalg` is required whenever `privatekey` is set and selects the signing algorithm: `ml-dsa-44`, `ml-dsa-65`, or `ml-dsa-87`. The `ml-dsa-65` default applies only to key generation and migration. Each NAS has exactly one signing key and signs each request with one signature; there are no per-configuration private keys on the client. Private keys are never sent to the remote.
 
 ### Generating signing keys
 
-The Go `privatekey` and middleware `publickey` must be the matching halves of the same Ed25519 key pair. Each must be canonical padded base64 of the raw 32 bytes.
+The Go `privatekeyalg`/`privatekey` and a middleware top-level `keys` entry's
+`alg`/`publicKey` must be matching halves of the same key pair. Each is
+canonical padded base64 of the raw 32-byte seed (client) or raw public key bytes
+(server); public key sizes are 1312 bytes for ML-DSA-44, 1952 for ML-DSA-65,
+and 2592 for ML-DSA-87.
 
-Run the driver binary to generate a fresh Ed25519 key pair:
+Run the driver binary to generate a fresh key pair:
 
 ```sh
-truenas-csi keygen
+truenas-csi keygen [-alg ml-dsa-44|ml-dsa-65|ml-dsa-87]
 ```
 
-It prints the YAML fields directly to stdout:
+Without `-alg` it generates an ML-DSA-65 key pair. It prints the YAML fields
+directly to stdout:
 
 ```yaml
+privatekeyalg: <ml-dsa-44|ml-dsa-65|ml-dsa-87>
 privatekey: <canonical-base64-32-byte-seed>
-publickey: <canonical-base64-32-byte-public-key>
+publickey: <canonical-base64-raw-public-key>
 ```
 
-Put `privatekey` in the Go `truenas-config` and the corresponding `publickey` in
-middleware's `publickey` (or a matching per-configuration `publickey` override).
-Keep the private key secret; it authenticates requests but does not encrypt
-responses, so TLS is still required in production. A Go NAS key can only operate
-on remote configurations whose effective public key matches it; use separate NAS
-entries with different keys if a remote server uses different configuration keys.
+Alternatively, generate the same key pair with OpenSSL 3.5 or later. The
+following example uses ML-DSA-65:
+
+```sh
+openssl genpkey -algorithm ML-DSA-65 -out key.pem
+chmod 600 key.pem
+
+# privatekey: canonical padded base64 of the raw 32-byte seed
+openssl asn1parse -in key.pem -strparse 20 -strparse 4 -noout -out - \
+  | base64 | tr -d '\n'; echo
+
+# publickey: canonical padded base64 of the raw public key
+openssl pkey -in key.pem -pubout -outform DER \
+  | tail -c 1952 | base64 | tr -d '\n'; echo
+```
+
+OpenSSL's PKCS#8 ML-DSA encoding stores the 32-byte seed in the first inner
+OCTET STRING; the two `-strparse` offsets select it. For ML-DSA-44 use
+`-algorithm ML-DSA-44` and `tail -c 1312`; for ML-DSA-87 use
+`-algorithm ML-DSA-87` and `tail -c 2592`. The `asn1parse` command prints the
+`privatekey` value and the `pkey` command prints the `publickey` value; set the
+algorithm to match. `key.pem` contains the private key and must be kept secret.
+
+Put `privatekeyalg` and `privatekey` in the Go `truenas-config`, and put the
+corresponding `publickey` under a named entry in middleware's top-level `keys`
+map with a matching `alg`:
+
+```yaml
+keys:
+  default:
+    alg: ml-dsa-65
+    publicKey: <canonical-base64-raw-public-key>
+```
+
+Middleware labels are local configuration names; a configuration can optionally
+restrict which labels it accepts with `configurations.<name>.keys`. Keep the
+private key secret; it authenticates requests but does not encrypt responses, so
+TLS is still required in production. A Go NAS key can only operate on remote
+configurations whose allowed keys include its matching public key; use separate
+NAS entries with different keys if a remote server uses different configuration
+keys.
+
+Keys can be rotated without downtime: add a new top-level key entry (and add its
+label to any configuration allowlists), roll the Go NASs to the matching new
+`privatekeyalg`/`privatekey`, then remove the old key entry and label. Middleware
+reloads configuration with `tcsi.reload`; the wire key ID is derived from the
+public key, so no client-side configuration of a key ID is needed.
 
 ### Migrating from legacy `apiurl` configuration
 
@@ -76,17 +124,18 @@ truenas-csi migrate -config legacy-controller.yml -out-dir migrated
 The command writes:
 
 - `<out-dir>/controller.yml` (mode `0600`): the Go TCSI configuration. Each NAS
-  keeps its name and `insecureSkipVerify`, gets a fresh `privatekey` and a
-  derived `tcsiaddress`; `apiurl`, `apikey`, `username`, `password`, `nfs`,
-  `iscsi`, and `configurations` are removed.
+  keeps its name and `insecureSkipVerify`, gets `privatekeyalg: ml-dsa-65`, a
+  fresh ML-DSA-65 `privatekey`, and a derived `tcsiaddress`; `apiurl`, `apikey`,
+  `username`, `password`, `nfs`, `iscsi`, and `configurations` are removed.
 - `<out-dir>/helm-values.yml` (mode `0600`): a Helm chart values fragment under
-  `controller:`. Each NAS has `tcsiaddress`, `privatekey`, optional
-  `insecureSkipVerify`, and `configurations` with the same configuration names
-  mapped to `null`; only the names are needed to create StorageClasses.
+  `controller:`. Each NAS has `tcsiaddress`, `privatekeyalg`, `privatekey`,
+  optional `insecureSkipVerify`, and `configurations` with the same configuration
+  names mapped to `null`; only the names are needed to create StorageClasses.
 - `<out-dir>/middleware/<nas>.yml` (mode `0600`): the matching flattened
-  middleware configuration for each NAS, containing `schemaVersion: 1`, the
-  matching `publickey`, and the legacy `nfs`, `iscsi`, and `configurations`
-  fields (including per-configuration overrides).
+  middleware configuration for each NAS, containing `schemaVersion: 1`, a `keys`
+  map with a `default` entry (`alg: ml-dsa-65`) holding the matching `publicKey`,
+  and the legacy `nfs`, `iscsi`, and `configurations` fields (including
+  per-configuration overrides).
 
 The output directory and its `middleware` subdirectory are created with mode
 `0700`; an existing output directory is also tightened to `0700` when migration
@@ -104,22 +153,40 @@ Configuration names must also be valid Helm/StorageClass DNS labels.
 
 Existing output files are not overwritten unless `-force` is given. Legacy API
 keys and passwords are not copied to any generated file or printed. Install the
-generated middleware file as `/data/truenas-csi/controller.yml` on the
+generated middleware file as `/data/tcsi/controller.yml` on the
 corresponding TrueNAS server and reload TCSI.
 
 `tcsiaddress` must point to another instance of this driver, normally the embedded TrueNAS TCSI controller in middlewared. The remote must return this driver's `b64` volume context; arbitrary CSI drivers will not work.
 
 The NAS key is the top-level YAML key and must match the value of the `truenas-csi.dravanet.net/nas` StorageClass parameter (or `default` when omitted). It must be non-empty and must not contain `:`. The key is the routing prefix: the Go controller adds `<nas>:` to `CreateVolume`/`CreateSnapshot` responses and strips it before forwarding other requests. The remote therefore only deals with plain ZFS names (`<dataset>` and `<dataset>@<snap>`).
 
-The TCSI backend forwards every controller RPC it implements (volume create/delete/validate/expand and snapshot create/delete) to the configured endpoint and translates ids at the boundary. It performs no local TrueNAS API calls. Every forwarded request is signed with Ed25519 metadata:
+The TCSI backend forwards every controller RPC it implements (volume create/delete/validate/expand and snapshot create/delete) to the configured endpoint and translates ids at the boundary. It performs no local TrueNAS API calls. Every forwarded request is signed using the NAS's configured ML-DSA key with one signature and these metadata fields:
 
 ```text
 x-csi-timestamp: <Unix time in decimal seconds>
 x-csi-nonce: <base64 of 16 random bytes>
-x-csi-signature: <base64 of 64-byte Ed25519 signature>
+x-csi-key-id: <base64url of the derived 32-byte key ID>
+x-csi-signature: <base64 of ML-DSA signature>
 ```
 
-The signature covers the gRPC method, the timestamp, the nonce, and a canonical protobuf digest of the forwarded (post-prefix-strip) request. It does not contain a configuration or dataset scope. The client signs every request with its single NAS key. The remote middleware resolves the configuration from the request (`CreateVolume` configuration selector or the dataset part of the volume/snapshot id), selects the corresponding configured public key, and verifies the signature. For unscoped requests such as unknown methods and malformed ids, any configured public key may verify the signature.
+The signature covers a payload prefixed with `truenas-csi-auth-v2\0` and made of
+length-prefixed (4-byte big-endian) fields: the key ID, gRPC method, timestamp,
+raw 16-byte nonce, and canonical protobuf digest of the forwarded
+(post-prefix-strip) request. The key ID is hidden and derived, not configured:
+it is the full 32-byte SHA-256 of
+`"truenas-csi-key-v1\0" || type || "\0" || raw_public_key`, encoded as unpadded
+base64url (43 characters). Middleware computes the same value for configured
+public keys. Middleware also accepts the `truenas-csi-auth-v1\0` payload without
+`x-csi-key-id`, trying all eligible keys.
+
+The payload does not contain a configuration or dataset scope. The client signs
+every request with its single NAS key. The remote middleware resolves the
+configuration from the request (`CreateVolume` configuration selector or the
+dataset part of the volume/snapshot id), selects that configuration's allowed
+keys, filters them by the optional key ID, and verifies the signature. The key ID
+only narrows candidates within that allowlist; signature verification remains
+authoritative. For unscoped requests such as unknown methods and malformed ids,
+any configured public key may verify the signature.
 
 A TCSI NAS needs no `configurations`, dataset roots, or per-configuration settings. For existing volumes and snapshots, the Go proxy simply strips the `<nas>:` prefix and sends the plain id signed with the NAS key; it does not resolve which remote configuration owns the dataset. The canonical encoding and server-side configuration/key resolution are documented in the middleware `tcsi/README.md`. In the embedded-controller setup, `tcsiaddress` points at nginx on the TrueNAS UI port, which routes `/csi.v1.*` to middlewared's Unix socket.
 

@@ -35,15 +35,20 @@ const (
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  truenas-csi [flags]")
-	fmt.Fprintln(w, "  truenas-csi keygen")
+	fmt.Fprintln(w, "  truenas-csi keygen [-alg <algorithm>]")
 	fmt.Fprintln(w, "  truenas-csi migrate -config <legacy.yml> -out-dir <dir> [-force]")
 }
 
 func runKeygen(args []string, stdout, stderr io.Writer) int {
 	flags := stdflag.NewFlagSet("keygen", stdflag.ContinueOnError)
 	flags.SetOutput(stderr)
+	keyAlgFlag := flags.String(
+		"alg",
+		string(config.DefaultKeyType),
+		"signing key algorithm: ml-dsa-65 (default), ml-dsa-44, or ml-dsa-87",
+	)
 	flags.Usage = func() {
-		fmt.Fprintln(stderr, "usage: truenas-csi keygen")
+		fmt.Fprintln(stderr, "usage: truenas-csi keygen [-alg <algorithm>]")
 	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, stdflag.ErrHelp) {
@@ -56,14 +61,20 @@ func runKeygen(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	privateKey, publicKey, err := config.GenerateKeyPair()
+	keyType, err := config.ParseKeyType(*keyAlgFlag)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	privateKey, publicKey, err := config.GenerateKeyPairForType(keyType)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	if _, err := fmt.Fprintf(
 		stdout,
-		"privatekey: %s\npublickey: %s\n",
+		"privatekeyalg: %s\nprivatekey: %s\npublickey: %s\n",
+		keyType,
 		privateKey,
 		publicKey,
 	); err != nil {

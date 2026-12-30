@@ -3,7 +3,6 @@ package tcsi
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -19,33 +18,35 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+
+	"github.com/dravanet/truenas-csi/pkg/config"
 )
 
 const (
-	authVersion = "truenas-csi-auth-v1\x00"
+	authVersionV1 = "truenas-csi-auth-v1\x00"
+	authVersionV2 = "truenas-csi-auth-v2\x00"
 
 	metadataTimestamp = "x-csi-timestamp"
 	metadataNonce     = "x-csi-nonce"
+	metadataKeyID     = "x-csi-key-id"
 	metadataSignature = "x-csi-signature"
 
 	nonceSize = 16
 )
 
 type requestSigner struct {
-	privateKey ed25519.PrivateKey
+	signingKey *config.SigningKey
 	now        func() time.Time
 	random     io.Reader
 }
 
-func newRequestSigner(privateKey ed25519.PrivateKey) (*requestSigner, error) {
-	if len(privateKey) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf(
-			"privatekey must be a 32-byte Ed25519 key",
-		)
+func newRequestSigner(signingKey *config.SigningKey) (*requestSigner, error) {
+	if signingKey == nil {
+		return nil, fmt.Errorf("privatekey is required for TCSI signing")
 	}
 
 	return &requestSigner{
-		privateKey: privateKey,
+		signingKey: signingKey,
 		now:        time.Now,
 		random:     rand.Reader,
 	}, nil
@@ -62,13 +63,28 @@ func appendLengthPrefixed(dst, value []byte) []byte {
 	return append(dst, value...)
 }
 
-func canonicalPayload(
+func canonicalPayloadV1(
 	method, timestamp string,
 	nonce []byte,
 	digest []byte,
 ) []byte {
 	payload := make([]byte, 0, 64+len(method)+len(timestamp)+len(nonce)+len(digest))
-	payload = append(payload, authVersion...)
+	payload = append(payload, authVersionV1...)
+	payload = appendLengthPrefixed(payload, []byte(method))
+	payload = appendLengthPrefixed(payload, []byte(timestamp))
+	payload = appendLengthPrefixed(payload, nonce)
+	payload = appendLengthPrefixed(payload, digest)
+	return payload
+}
+
+func canonicalPayloadV2(
+	method, timestamp, keyID string,
+	nonce []byte,
+	digest []byte,
+) []byte {
+	payload := make([]byte, 0, 64+len(keyID)+len(method)+len(timestamp)+len(nonce)+len(digest))
+	payload = append(payload, authVersionV2...)
+	payload = appendLengthPrefixed(payload, []byte(keyID))
 	payload = appendLengthPrefixed(payload, []byte(method))
 	payload = appendLengthPrefixed(payload, []byte(timestamp))
 	payload = appendLengthPrefixed(payload, nonce)
@@ -253,13 +269,18 @@ func (s *requestSigner) sign(
 		return ctx, err
 	}
 
-	payload := canonicalPayload(method, timestamp, nonce, digest)
-	signature := ed25519.Sign(s.privateKey, payload)
+	keyID := s.signingKey.KeyID()
+	payload := canonicalPayloadV2(method, timestamp, keyID, nonce, digest)
+	signature, err := s.signingKey.Sign(payload)
+	if err != nil {
+		return ctx, fmt.Errorf("signing request: %w", err)
+	}
 
 	ctx = metadata.AppendToOutgoingContext(
 		ctx,
 		metadataTimestamp, timestamp,
 		metadataNonce, base64.StdEncoding.EncodeToString(nonce),
+		metadataKeyID, keyID,
 		metadataSignature, base64.StdEncoding.EncodeToString(signature),
 	)
 	return ctx, nil

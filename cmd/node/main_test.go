@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"encoding/base64"
 	"os"
 	"path/filepath"
@@ -13,21 +12,23 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
-func parseKeygenOutput(t *testing.T, output string) (string, string) {
+func parseKeygenOutput(t *testing.T, output string) (string, string, string) {
 	t.Helper()
 
 	lines := strings.Split(strings.TrimSpace(output), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 output lines, got %d: %q", len(lines), output)
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 output lines, got %d: %q", len(lines), output)
 	}
 
-	var privateKey, publicKey string
+	var keyType, privateKey, publicKey string
 	for _, line := range lines {
 		key, value, ok := strings.Cut(line, ": ")
 		if !ok {
 			t.Fatalf("invalid output line %q", line)
 		}
 		switch key {
+		case "privatekeyalg":
+			keyType = value
 		case "privatekey":
 			privateKey = value
 		case "publickey":
@@ -36,10 +37,10 @@ func parseKeygenOutput(t *testing.T, output string) (string, string) {
 			t.Fatalf("unexpected output key %q", key)
 		}
 	}
-	if privateKey == "" || publicKey == "" {
+	if keyType == "" || privateKey == "" || publicKey == "" {
 		t.Fatalf("missing key in output: %q", output)
 	}
-	return privateKey, publicKey
+	return keyType, privateKey, publicKey
 }
 
 func TestRunKeygen(t *testing.T) {
@@ -51,9 +52,47 @@ func TestRunKeygen(t *testing.T) {
 		t.Fatalf("unexpected stderr: %q", stderr.String())
 	}
 
-	privateKey, publicKey := parseKeygenOutput(t, output.String())
+	keyType, privateKey, publicKey := parseKeygenOutput(t, output.String())
+	if keyType != string(config.DefaultKeyType) {
+		t.Fatalf("unexpected default key type: %q", keyType)
+	}
 	if privateKey == "" || publicKey == "" {
 		t.Fatal("missing generated key")
+	}
+}
+
+func TestRunKeygenForType(t *testing.T) {
+	for _, keyType := range []string{"ml-dsa-44", "ml-dsa-65", "ml-dsa-87"} {
+		t.Run(keyType, func(t *testing.T) {
+			var output, stderr bytes.Buffer
+			if code := run([]string{"keygen", "-alg", keyType}, &output, &stderr); code != 0 {
+				t.Fatalf("run keygen returned %d, stderr: %s", code, stderr.String())
+			}
+			gotType, privateKey, publicKey := parseKeygenOutput(t, output.String())
+			if gotType != keyType {
+				t.Fatalf("key type = %q, want %q", gotType, keyType)
+			}
+			if privateKey == "" || publicKey == "" {
+				t.Fatal("missing generated key")
+			}
+		})
+	}
+}
+
+func TestRunKeygenRejectsInvalidType(t *testing.T) {
+	for _, value := range []string{"rsa", "ed25519"} {
+		t.Run(value, func(t *testing.T) {
+			var output, stderr bytes.Buffer
+			if code := run([]string{"keygen", "-alg", value}, &output, &stderr); code != 1 {
+				t.Fatalf("expected exit code 1, got %d", code)
+			}
+			if output.Len() != 0 {
+				t.Fatalf("unexpected stdout: %q", output.String())
+			}
+			if !strings.Contains(stderr.String(), "unsupported key type") {
+				t.Fatalf("unexpected stderr: %q", stderr.String())
+			}
+		})
 	}
 }
 
@@ -221,6 +260,7 @@ func TestRunMigrate(t *testing.T) {
 	var helmValues struct {
 		Controller map[string]struct {
 			TCSIAddress        string                 `yaml:"tcsiaddress"`
+			PrivateKeyAlg      string                 `yaml:"privatekeyalg"`
 			PrivateKey         string                 `yaml:"privatekey"`
 			InsecureSkipVerify bool                   `yaml:"insecureSkipVerify"`
 			Configurations     map[string]interface{} `yaml:"configurations"`
@@ -235,6 +275,9 @@ func TestRunMigrate(t *testing.T) {
 	}
 	if helmNAS.TCSIAddress != "https://nas.example:8443" {
 		t.Fatalf("unexpected Helm TCSI address: %q", helmNAS.TCSIAddress)
+	}
+	if helmNAS.PrivateKeyAlg != string(config.DefaultKeyType) {
+		t.Fatalf("unexpected Helm privatekeyalg: %q", helmNAS.PrivateKeyAlg)
 	}
 	if helmNAS.PrivateKey != nas.PrivateKey {
 		t.Fatal("Helm private key does not match Go private key")
@@ -262,8 +305,11 @@ func TestRunMigrate(t *testing.T) {
 		}
 	}
 	var middleware struct {
-		SchemaVersion  int                              `yaml:"schemaVersion"`
-		PublicKey      string                           `yaml:"publickey"`
+		SchemaVersion int `yaml:"schemaVersion"`
+		Keys          map[string]struct {
+			Alg       string `yaml:"alg"`
+			PublicKey string `yaml:"publicKey"`
+		} `yaml:"keys"`
 		NFS            *config.NFS                      `yaml:"nfs"`
 		ISCSI          *config.ISCSI                    `yaml:"iscsi"`
 		Configurations map[string]*config.Configuration `yaml:"configurations"`
@@ -294,8 +340,23 @@ func TestRunMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode private key: %v", err)
 	}
-	expectedPublic := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
-	if middleware.PublicKey != base64.StdEncoding.EncodeToString(expectedPublic) {
+	if len(seed) != 32 {
+		t.Fatalf("unexpected private key seed length: %d", len(seed))
+	}
+	if nas.PrivateKeyAlg != config.DefaultKeyType {
+		t.Fatalf("unexpected migrated privatekeyalg: %q", nas.PrivateKeyAlg)
+	}
+	expectedKey, err := config.NewSigningKey(nas.PrivateKeyAlg, seed)
+	if err != nil {
+		t.Fatalf("deriving migrated Go signing key: %v", err)
+	}
+	if expectedKey.Type() != config.DefaultKeyType {
+		t.Fatalf("unexpected migrated key type: %q", expectedKey.Type())
+	}
+	migratedKey, ok := middleware.Keys["default"]
+	if !ok ||
+		migratedKey.Alg != string(config.DefaultKeyType) ||
+		migratedKey.PublicKey != base64.StdEncoding.EncodeToString(expectedKey.PublicKey()) {
 		t.Fatal("middleware public key does not match Go private key")
 	}
 

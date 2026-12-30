@@ -1,7 +1,7 @@
 package config
 
 import (
-	"crypto/ed25519"
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"net/url"
@@ -30,16 +30,23 @@ var validVolBlockSizes = map[string]bool{
 
 // GoNASConfig is a migrated TCSI controller configuration for one NAS.
 type GoNASConfig struct {
-	TCSIAddress        string `yaml:"tcsiaddress"`
-	PrivateKey         string `yaml:"privatekey"`
-	InsecureSkipVerify bool   `yaml:"insecureSkipVerify,omitempty"`
+	TCSIAddress        string  `yaml:"tcsiaddress"`
+	PrivateKeyAlg      KeyType `yaml:"privatekeyalg"`
+	PrivateKey         string  `yaml:"privatekey"`
+	InsecureSkipVerify bool    `yaml:"insecureSkipVerify,omitempty"`
+}
+
+// MiddlewareKey is one named public key accepted by the middleware.
+type MiddlewareKey struct {
+	Alg       KeyType `yaml:"alg"`
+	PublicKey string  `yaml:"publicKey"`
 }
 
 // MiddlewareConfig is the flattened middleware-side TCSI configuration for
 // one NAS server.
 type MiddlewareConfig struct {
 	SchemaVersion  int                       `yaml:"schemaVersion"`
-	PublicKey      string                    `yaml:"publickey"`
+	Keys           map[string]*MiddlewareKey `yaml:"keys"`
 	NFS            *NFS                      `yaml:"nfs,omitempty"`
 	ISCSI          *ISCSI                    `yaml:"iscsi,omitempty"`
 	Configurations map[string]*Configuration `yaml:"configurations"`
@@ -50,6 +57,7 @@ type MiddlewareConfig struct {
 // uses the names to create StorageClasses and ignores the configuration body.
 type HelmNASConfig struct {
 	TCSIAddress        string                 `yaml:"tcsiaddress"`
+	PrivateKeyAlg      KeyType                `yaml:"privatekeyalg"`
 	PrivateKey         string                 `yaml:"privatekey"`
 	InsecureSkipVerify bool                   `yaml:"insecureSkipVerify,omitempty"`
 	Configurations     map[string]interface{} `yaml:"configurations"`
@@ -137,17 +145,23 @@ func migrateWithKeyGen(cfg CSIConfiguration, generateKeyPair keyPairGenerator) (
 		if err != nil {
 			return nil, fmt.Errorf("NAS %q: %w", name, err)
 		}
-		parsedPrivateKey, err := parsePrivateKey(privateKey)
+		parsedPrivateKey, err := parsePrivateKey(DefaultKeyType, privateKey)
 		if err != nil {
 			return nil, fmt.Errorf("NAS %q: generated invalid privatekey: %w", name, err)
 		}
 		if err := validatePublicKey(publicKey, parsedPrivateKey); err != nil {
 			return nil, fmt.Errorf("NAS %q: generated invalid publickey: %w", name, err)
 		}
-		middlewareConfig.PublicKey = publicKey
+		middlewareConfig.Keys = map[string]*MiddlewareKey{
+			"default": {
+				Alg:       DefaultKeyType,
+				PublicKey: publicKey,
+			},
+		}
 
 		result.GoConfiguration[name] = &GoNASConfig{
 			TCSIAddress:        address,
+			PrivateKeyAlg:      DefaultKeyType,
 			PrivateKey:         privateKey,
 			InsecureSkipVerify: nas.InsecureSkipVerify,
 		}
@@ -157,6 +171,7 @@ func migrateWithKeyGen(cfg CSIConfiguration, generateKeyPair keyPairGenerator) (
 		}
 		result.HelmValues.Controller[name] = &HelmNASConfig{
 			TCSIAddress:        address,
+			PrivateKeyAlg:      DefaultKeyType,
 			PrivateKey:         privateKey,
 			InsecureSkipVerify: nas.InsecureSkipVerify,
 			Configurations:     helmConfigurations,
@@ -270,17 +285,26 @@ func sortedConfigurationNames(configurations map[string]*Configuration) []string
 	return names
 }
 
-func validatePublicKey(value string, privateKey ed25519.PrivateKey) error {
+func validatePublicKey(value string, privateKey *SigningKey) error {
+	spec, err := privateKey.keyType.spec()
+	if err != nil {
+		return err
+	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(value)
 	if err != nil ||
 		base64.StdEncoding.EncodeToString(raw) != value {
-		return fmt.Errorf("must be canonical base64 encoding of a 32-byte Ed25519 key")
+		return fmt.Errorf(
+			"must be canonical base64 encoding of a %d-byte %s public key",
+			spec.publicKeySize, privateKey.keyType,
+		)
 	}
-	if len(raw) != ed25519.PublicKeySize {
-		return fmt.Errorf("must decode to a 32-byte Ed25519 key")
+	if len(raw) != spec.publicKeySize {
+		return fmt.Errorf(
+			"must decode to a %d-byte %s public key",
+			spec.publicKeySize, privateKey.keyType,
+		)
 	}
-	expected := privateKey.Public().(ed25519.PublicKey)
-	if string(raw) != string(expected) {
+	if !bytes.Equal(raw, privateKey.publicKey) {
 		return fmt.Errorf("does not match privatekey")
 	}
 	return nil

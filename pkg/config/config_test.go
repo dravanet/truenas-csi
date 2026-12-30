@@ -1,7 +1,8 @@
 package config
 
 import (
-	"crypto/ed25519"
+	"bytes"
+	"crypto/mldsa"
 	"encoding/base64"
 	"testing"
 
@@ -14,6 +15,7 @@ func TestTCSIOnlyNASConfiguration(t *testing.T) {
 	data := []byte(`
 default:
   tcsiaddress: 192.0.2.1:50051
+  privatekeyalg: ml-dsa-65
   privatekey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 `)
 
@@ -41,6 +43,7 @@ func TestTCSIIgnoresConfigurations(t *testing.T) {
 	data := []byte(`
 default:
   tcsiaddress: 192.0.2.1:50051
+  privatekeyalg: ml-dsa-65
   privatekey: ` + testPrivateKey0 + `
   configurations:
     default: {}
@@ -111,6 +114,7 @@ func TestInsecureSkipVerifyConfiguration(t *testing.T) {
 	data := []byte(`
 tcsiaddress:
   tcsiaddress: grpcs://192.0.2.1:50051
+  privatekeyalg: ml-dsa-65
   privatekey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
   insecureSkipVerify: true
 legacy:
@@ -164,6 +168,7 @@ func TestNASSigningKey(t *testing.T) {
 	data := []byte(`
 default:
   tcsiaddress: 192.0.2.1:50051
+  privatekeyalg: ml-dsa-65
   privatekey: ` + testPrivateKey0 + `
 `)
 
@@ -176,9 +181,117 @@ default:
 	}
 
 	seed, _ := base64.StdEncoding.DecodeString(testPrivateKey0)
-	want := ed25519.NewKeyFromSeed(seed)
-	if got := cfg["default"].SigningKey(); string(got) != string(want) {
+	wantKey, err := NewSigningKey(KeyTypeMLDSA65, seed)
+	if err != nil {
+		t.Fatalf("failed deriving expected key: %v", err)
+	}
+	got := cfg["default"].SigningKey()
+	if got == nil {
+		t.Fatal("missing signing key")
+	}
+	if got.Type() != KeyTypeMLDSA65 {
+		t.Fatalf("unexpected signing key type: %q", got.Type())
+	}
+	if !bytes.Equal(got.PublicKey(), wantKey.PublicKey()) {
 		t.Fatal("unexpected signing key")
+	}
+}
+
+func TestNASSigningKeyTypes(t *testing.T) {
+	seed := bytes.Repeat([]byte{1}, keySeedSize)
+	privateKey := base64.StdEncoding.EncodeToString(seed)
+	for keyType, publicKeySize := range map[KeyType]int{
+		KeyTypeMLDSA44: mldsa.MLDSA44PublicKeySize,
+		KeyTypeMLDSA65: mldsa.MLDSA65PublicKeySize,
+		KeyTypeMLDSA87: mldsa.MLDSA87PublicKeySize,
+	} {
+		t.Run(string(keyType), func(t *testing.T) {
+			data := []byte(`
+default:
+  tcsiaddress: 192.0.2.1:50051
+  privatekeyalg: ` + string(keyType) + `
+  privatekey: ` + privateKey + `
+`)
+
+			var cfg CSIConfiguration
+			if err := yaml.Unmarshal(data, &cfg); err != nil {
+				t.Fatalf("failed parsing config: %v", err)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("failed validating config: %v", err)
+			}
+			got := cfg["default"].SigningKey()
+			if got == nil || got.Type() != keyType {
+				t.Fatalf("unexpected signing key: %+v", got)
+			}
+			if len(got.PublicKey()) != publicKeySize {
+				t.Fatalf(
+					"public key size = %d, want %d",
+					len(got.PublicKey()), publicKeySize,
+				)
+			}
+		})
+	}
+}
+
+func TestInvalidPrivateKeyAlg(t *testing.T) {
+	for _, value := range []string{"rsa", "Ed25519", "ed25519", "ml-dsa-64"} {
+		data := []byte(`
+default:
+  tcsiaddress: 192.0.2.1:50051
+  privatekeyalg: ` + value + `
+  privatekey: ` + testPrivateKey0 + `
+`)
+		var cfg CSIConfiguration
+		if err := yaml.Unmarshal(data, &cfg); err != nil {
+			t.Fatalf("failed parsing config: %v", err)
+		}
+		if err := cfg.Validate(); err == nil ||
+			!bytes.Contains([]byte(err.Error()), []byte("privatekeyalg")) {
+			t.Fatalf("expected privatekeyalg %q to be rejected, got %v", value, err)
+		}
+	}
+}
+
+func TestPrivateKeyRequiresPrivateKeyAlg(t *testing.T) {
+	for name, data := range map[string][]byte{
+		"tcsiaddress": []byte(`
+default:
+  tcsiaddress: 192.0.2.1:50051
+  privatekey: ` + testPrivateKey0 + `
+`),
+		"apiurl": []byte(`
+default:
+  apiurl: http://nas.example/api/v2.0
+  privatekey: ` + testPrivateKey0 + `
+`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var cfg CSIConfiguration
+			if err := yaml.Unmarshal(data, &cfg); err != nil {
+				t.Fatalf("failed parsing config: %v", err)
+			}
+			err := cfg.Validate()
+			if err == nil ||
+				!bytes.Contains([]byte(err.Error()), []byte("privatekeyalg")) {
+				t.Fatalf("expected missing privatekeyalg to be rejected, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPrivateKeyAlgRequiresPrivateKey(t *testing.T) {
+	data := []byte(`
+default:
+  tcsiaddress: 192.0.2.1:50051
+  privatekeyalg: ml-dsa-65
+`)
+	var cfg CSIConfiguration
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("failed parsing config: %v", err)
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected missing privatekey to be rejected")
 	}
 }
 
@@ -210,6 +323,7 @@ func TestInvalidPrivateKeys(t *testing.T) {
 		data := []byte(`
 default:
   tcsiaddress: 192.0.2.1:50051
+  privatekeyalg: ml-dsa-65
   privatekey: ` + key + `
 `)
 		var cfg CSIConfiguration

@@ -2,7 +2,6 @@ package config
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -13,11 +12,13 @@ import (
 func testMigrationKeyPair(t *testing.T, seedByte byte) (string, string) {
 	t.Helper()
 
-	seed := bytes.Repeat([]byte{seedByte}, ed25519.SeedSize)
-	key := ed25519.NewKeyFromSeed(seed)
-	public := key.Public().(ed25519.PublicKey)
+	seed := bytes.Repeat([]byte{seedByte}, keySeedSize)
+	key, err := NewSigningKey(DefaultKeyType, seed)
+	if err != nil {
+		t.Fatalf("failed creating migration key: %v", err)
+	}
 	return base64.StdEncoding.EncodeToString(seed),
-		base64.StdEncoding.EncodeToString(public)
+		base64.StdEncoding.EncodeToString(key.PublicKey())
 }
 
 func fixedKeyGen(t *testing.T) keyPairGenerator {
@@ -95,6 +96,9 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 	if goDefault.TCSIAddress != "https://nas1.example:8443" {
 		t.Fatalf("unexpected default TCSI address: %q", goDefault.TCSIAddress)
 	}
+	if goDefault.PrivateKeyAlg != DefaultKeyType {
+		t.Fatalf("unexpected default privatekeyalg: %q", goDefault.PrivateKeyAlg)
+	}
 	if goDefault.PrivateKey != privateKey {
 		t.Fatal("unexpected default private key")
 	}
@@ -119,6 +123,9 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 	}
 	if helmDefault.TCSIAddress != "https://nas1.example:8443" {
 		t.Fatalf("unexpected default Helm TCSI address: %q", helmDefault.TCSIAddress)
+	}
+	if helmDefault.PrivateKeyAlg != DefaultKeyType {
+		t.Fatalf("unexpected Helm privatekeyalg: %q", helmDefault.PrivateKeyAlg)
 	}
 	if helmDefault.PrivateKey != privateKey {
 		t.Fatal("unexpected default Helm private key")
@@ -154,7 +161,9 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 	if middleware.SchemaVersion != 1 {
 		t.Fatalf("unexpected schemaVersion: %d", middleware.SchemaVersion)
 	}
-	if middleware.PublicKey != publicKey {
+	if middleware.Keys["default"] == nil ||
+		middleware.Keys["default"].Alg != KeyTypeMLDSA65 ||
+		middleware.Keys["default"].PublicKey != publicKey {
 		t.Fatal("unexpected middleware public key")
 	}
 	if middleware.NFS == nil || middleware.NFS.Server != "nas1.example" {
@@ -231,12 +240,21 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 	if err := migratedGo.Validate(); err != nil {
 		t.Fatalf("migrated Go configuration is invalid: %v", err)
 	}
+	if migratedGo["default"].SigningKey().Type() != KeyTypeMLDSA65 {
+		t.Fatalf(
+			"migrated Go key type = %q, want %q",
+			migratedGo["default"].SigningKey().Type(),
+			KeyTypeMLDSA65,
+		)
+	}
 
 	var migratedMiddleware MiddlewareConfig
 	if err := yaml.Unmarshal(middlewareYAML, &migratedMiddleware); err != nil {
 		t.Fatalf("unmarshal migrated middleware configuration: %v", err)
 	}
-	if migratedMiddleware.PublicKey != publicKey {
+	if migratedMiddleware.Keys["default"] == nil ||
+		migratedMiddleware.Keys["default"].Alg != KeyTypeMLDSA65 ||
+		migratedMiddleware.Keys["default"].PublicKey != publicKey {
 		t.Fatal("migrated middleware public key changed")
 	}
 }
@@ -269,19 +287,23 @@ func TestMigrateUsesDistinctKeys(t *testing.T) {
 		}
 		keys[goConfig.PrivateKey] = true
 
-		key, err := parsePrivateKey(goConfig.PrivateKey)
+		if goConfig.PrivateKeyAlg != DefaultKeyType {
+			t.Fatalf("NAS %q privatekeyalg = %q, want %q", name, goConfig.PrivateKeyAlg, DefaultKeyType)
+		}
+		key, err := parsePrivateKey(goConfig.PrivateKeyAlg, goConfig.PrivateKey)
 		if err != nil {
 			t.Fatalf("NAS %q has invalid private key: %v", name, err)
 		}
-		public := base64.StdEncoding.EncodeToString(
-			key.Public().(ed25519.PublicKey),
-		)
-		if result.Middleware[name].PublicKey != public {
+		public := base64.StdEncoding.EncodeToString(key.PublicKey())
+		migratedKey := result.Middleware[name].Keys["default"]
+		if migratedKey == nil || migratedKey.PublicKey != public ||
+			migratedKey.Alg != DefaultKeyType {
 			t.Fatalf("NAS %q public key does not match private key", name)
 		}
 		helm := result.HelmValues.Controller[name]
-		if helm == nil || helm.PrivateKey != goConfig.PrivateKey {
-			t.Fatalf("NAS %q Helm private key does not match Go config", name)
+		if helm == nil || helm.PrivateKeyAlg != DefaultKeyType ||
+			helm.PrivateKey != goConfig.PrivateKey {
+			t.Fatalf("NAS %q Helm key does not match Go config", name)
 		}
 		if len(helm.Configurations) != 1 || helm.Configurations["default"] != nil {
 			t.Fatalf("NAS %q has unexpected Helm configurations: %v", name, helm.Configurations)

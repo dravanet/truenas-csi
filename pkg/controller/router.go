@@ -59,15 +59,15 @@ func newNASBackend(name string, nas *config.FreeNAS) (csi.ControllerServer, erro
 				name,
 			)
 		}
-		privateKey := nas.SigningKey()
-		if len(privateKey) == 0 {
+		signingKey := nas.SigningKey()
+		if signingKey == nil {
 			return nil, fmt.Errorf(
 				"NAS %q: privatekey is required for tcsiaddress", name,
 			)
 		}
 
 		backend, err := tcsi.New(
-			csiAddress, name, privateKey,
+			csiAddress, name, signingKey,
 			nas.InsecureSkipVerify,
 		)
 		if err != nil {

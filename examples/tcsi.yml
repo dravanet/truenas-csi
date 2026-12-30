@@ -17,13 +17,20 @@ default:
   # responses and iSCSI credentials are protected by TLS. Signatures
   # authenticate requests but do not encrypt traffic.
   tcsiaddress: https://192.168.111.91:443
-  # Canonical padded base64 of the raw 32-byte Ed25519 private key seed whose
-  # public key is configured in middleware. This is the single signing key for
-  # all requests from this NAS; no configurations or dataset roots are needed.
-  # This is an example development key; generate your own (see "Generating
-  # signing keys" in README.md) and keep it in a Kubernetes Secret rather
-  # than a ConfigMap.
-  privatekey: "bh9KPJ0rflCBpsTws9leJ6jB9gtNfiOVjAofaz2eJHo="
+  # Signing key algorithm. Required for client configuration; one of:
+  # ml-dsa-44, ml-dsa-65, ml-dsa-87. Must match the `alg` of the
+  # middleware top-level `keys` entry holding the matching public key.
+  # The example privatekey below matches middleware's ML-DSA-44 example key.
+  privatekeyalg: ml-dsa-44
+  # Canonical padded base64 of the raw 32-byte private key seed for the chosen
+  # algorithm whose public key is configured in middleware. This is the single
+  # signing key for all requests from this NAS; no configurations or dataset
+  # roots are needed. The Go proxy sends the matching derived key ID in the
+  # x-csi-key-id metadata header and signs every request with one signature.
+  # This is an example development key; generate your own with
+  # `truenas-csi keygen` (see "Generating signing keys" in README.md) and keep
+  # it in a Kubernetes Secret rather than a ConfigMap.
+  privatekey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
   # Disable TLS certificate verification for self-signed certificates.
   # This also applies to an HTTPS apiurl. Defaults to false.
   # insecureSkipVerify: true

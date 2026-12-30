@@ -156,7 +156,7 @@ func TestBackendTranslatesCreateVolume(t *testing.T) {
 		"/csi.v1.Controller/CreateVolume",
 		backendServer.lastCreate,
 		backendServer.lastMD,
-		publicKeyForSeed(testSeed0),
+		testSigningKey(),
 	)
 }
 
@@ -415,7 +415,7 @@ func TestBackendSignsRequestsWithNASKey(t *testing.T) {
 		t.Helper()
 		verifyMetadata(
 			t, method, request, backendServer.lastMD,
-			publicKeyForSeed(testSeed0),
+			testSigningKey(),
 		)
 		nonce := backendServer.lastMD.Get(metadataNonce)[0]
 		if seenNonces[nonce] {

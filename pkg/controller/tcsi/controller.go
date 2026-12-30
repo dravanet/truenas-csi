@@ -2,7 +2,6 @@ package tcsi
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/tls"
 	"fmt"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dravanet/truenas-csi/pkg/config"
 	"github.com/dravanet/truenas-csi/pkg/csi"
 )
 
@@ -28,9 +28,9 @@ type Backend struct {
 
 // New creates a backend for the given remote TrueNAS TCSI controller address.
 // prefix is the NAS routing key added to and stripped from volume and
-// snapshot ids. privateKey is the NAS signing key used for every forwarded
+// snapshot ids. signingKey is the NAS signing key used for every forwarded
 // request.
-func New(address, prefix string, privateKey ed25519.PrivateKey, insecureSkipVerify bool) (*Backend, error) {
+func New(address, prefix string, signingKey *config.SigningKey, insecureSkipVerify bool) (*Backend, error) {
 	if prefix == "" || strings.ContainsRune(prefix, ':') {
 		return nil, fmt.Errorf(
 			"prefix %q is invalid: must be non-empty and must not contain ':'",
@@ -38,7 +38,7 @@ func New(address, prefix string, privateKey ed25519.PrivateKey, insecureSkipVeri
 		)
 	}
 
-	signer, err := newRequestSigner(privateKey)
+	signer, err := newRequestSigner(signingKey)
 	if err != nil {
 		return nil, err
 	}

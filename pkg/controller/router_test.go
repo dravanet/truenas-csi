@@ -559,8 +559,9 @@ func TestNewNASBackendSelectsImplementation(t *testing.T) {
 	}
 
 	backend, err = newNASBackend("remote", validatedNAS(t, &config.FreeNAS{
-		TCSIAddress: "tcp://remote.example:50051",
-		PrivateKey:  testPrivateKey,
+		TCSIAddress:   "tcp://remote.example:50051",
+		PrivateKeyAlg: config.KeyTypeMLDSA65,
+		PrivateKey:    testPrivateKey,
 	}))
 	if err != nil {
 		t.Fatalf("failed creating TCSI backend: %v", err)
@@ -585,8 +586,9 @@ func TestNewNASBackendTCSIAddressUsesNASPrefix(t *testing.T) {
 	t.Cleanup(server.Stop)
 
 	backend, err := newNASBackend("remote", validatedNAS(t, &config.FreeNAS{
-		TCSIAddress: lis.Addr().String(),
-		PrivateKey:  testPrivateKey,
+		TCSIAddress:   lis.Addr().String(),
+		PrivateKeyAlg: config.KeyTypeMLDSA65,
+		PrivateKey:    testPrivateKey,
 	}))
 	if err != nil {
 		t.Fatalf("failed creating TCSI backend: %v", err)
@@ -622,9 +624,10 @@ func TestNewNASBackendPrefersTCSIAddress(t *testing.T) {
 	defer log.SetOutput(oldOutput)
 
 	backend, err := newNASBackend("remote", validatedNAS(t, &config.FreeNAS{
-		APIUrl:      "http://nas.example/api/v2.0",
-		TCSIAddress: "remote.example:50051",
-		PrivateKey:  testPrivateKey,
+		APIUrl:        "http://nas.example/api/v2.0",
+		TCSIAddress:   "remote.example:50051",
+		PrivateKeyAlg: config.KeyTypeMLDSA65,
+		PrivateKey:    testPrivateKey,
 	}))
 	if err != nil {
 		t.Fatalf("failed creating backend: %v", err)

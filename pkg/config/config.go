@@ -1,8 +1,6 @@
 package config
 
 import (
-	"crypto/ed25519"
-	"encoding/base64"
 	"fmt"
 	"strings"
 )
@@ -27,8 +25,14 @@ type FreeNAS struct {
 	// TrueNAS Core : ApiKey
 	APIKey string `yaml:"apikey,omitempty"`
 
-	// PrivateKey is the base64-encoded raw 32-byte Ed25519 seed used to sign
-	// requests sent through tcsi. It is required when tcsiaddress is set.
+	// PrivateKeyAlg identifies the algorithm of PrivateKey. It is required
+	// when PrivateKey is set; DefaultKeyType is only used for key generation
+	// and migration.
+	PrivateKeyAlg KeyType `yaml:"privatekeyalg,omitempty"`
+
+	// PrivateKey is the canonical padded base64 encoding of the raw 32-byte
+	// seed used to sign requests sent through tcsi. It is required when
+	// tcsiaddress is set.
 	PrivateKey string `yaml:"privatekey,omitempty"`
 
 	// TCSIAddress, when set, makes the controller forward all controller requests
@@ -53,7 +57,7 @@ type FreeNAS struct {
 
 	name                  string
 	rootDsToConfiguration map[string]*Configuration
-	privateKey            ed25519.PrivateKey
+	privateKey            *SigningKey
 }
 
 // Name return NAS configuration's name
@@ -129,8 +133,20 @@ func (cfg *CSIConfiguration) Validate() error {
 func (nas *FreeNAS) Validate() error {
 	nas.rootDsToConfiguration = make(map[string]*Configuration)
 	nas.privateKey = nil
-	if nas.PrivateKey != "" {
-		key, err := parsePrivateKey(nas.PrivateKey)
+	if nas.PrivateKey != "" || nas.PrivateKeyAlg != "" {
+		if nas.PrivateKeyAlg == "" {
+			return fmt.Errorf("privatekeyalg is required when privatekey is set")
+		}
+		if nas.PrivateKey == "" {
+			return fmt.Errorf(
+				"privatekey is required when privatekeyalg is set",
+			)
+		}
+		keyType, err := ParseKeyType(string(nas.PrivateKeyAlg))
+		if err != nil {
+			return fmt.Errorf("invalid privatekeyalg: %w", err)
+		}
+		key, err := parsePrivateKey(keyType, nas.PrivateKey)
 		if err != nil {
 			return fmt.Errorf("invalid privatekey: %w", err)
 		}
@@ -183,21 +199,9 @@ func (cfg *FreeNAS) GetSparseForRootDataset(rootds string) bool {
 	return cfg.rootDsToConfiguration[rootds].Sparse
 }
 
-// SigningKey returns the parsed Ed25519 private key for tcsi.
-func (nas *FreeNAS) SigningKey() ed25519.PrivateKey {
+// SigningKey returns the parsed private key for tcsi.
+func (nas *FreeNAS) SigningKey() *SigningKey {
 	return nas.privateKey
-}
-
-func parsePrivateKey(value string) (ed25519.PrivateKey, error) {
-	raw, err := base64.StdEncoding.Strict().DecodeString(value)
-	if err != nil || len(raw) != ed25519.SeedSize ||
-		base64.StdEncoding.EncodeToString(raw) != value {
-		return nil, fmt.Errorf(
-			"must be canonical base64 encoding of a 32-byte Ed25519 key",
-		)
-	}
-
-	return ed25519.NewKeyFromSeed(raw), nil
 }
 
 func verifyDeletePolicy(c *Configuration) error {
