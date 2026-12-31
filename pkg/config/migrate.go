@@ -39,7 +39,7 @@ type GoNASConfig struct {
 // MiddlewareKey is one named public key accepted by the middleware.
 type MiddlewareKey struct {
 	Alg       KeyType `yaml:"alg"`
-	PublicKey string  `yaml:"publicKey"`
+	PublicKey string  `yaml:"publickey"`
 }
 
 // MiddlewareConfig is the flattened middleware-side TCSI configuration for

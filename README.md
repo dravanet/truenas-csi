@@ -45,7 +45,7 @@ For the legacy `apiurl` backend, `apikey` is required and is sent to the TrueNAS
 ### Generating signing keys
 
 The Go `privatekeyalg`/`privatekey` and a middleware top-level `keys` entry's
-`alg`/`publicKey` must be matching halves of the same key pair. Each is
+`alg`/`publickey` must be matching halves of the same key pair. Each is
 canonical padded base64 of the raw 32-byte seed (client) or raw public key bytes
 (server); public key sizes are 1312 bytes for ML-DSA-44, 1952 for ML-DSA-65,
 and 2592 for ML-DSA-87.
@@ -96,7 +96,7 @@ map with a matching `alg`:
 keys:
   default:
     alg: ml-dsa-65
-    publicKey: <canonical-base64-raw-public-key>
+    publickey: <canonical-base64-raw-public-key>
 ```
 
 Middleware labels are local configuration names; a configuration can optionally
@@ -133,7 +133,7 @@ The command writes:
   names mapped to `null`; only the names are needed to create StorageClasses.
 - `<out-dir>/middleware/<nas>.yml` (mode `0600`): the matching flattened
   middleware configuration for each NAS, containing `schemaVersion: 1`, a `keys`
-  map with a `default` entry (`alg: ml-dsa-65`) holding the matching `publicKey`,
+  map with a `default` entry (`alg: ml-dsa-65`) holding the matching `publickey`,
   and the legacy `nfs`, `iscsi`, and `configurations` fields (including
   per-configuration overrides).
 

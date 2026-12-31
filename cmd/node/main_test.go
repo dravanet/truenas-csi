@@ -308,7 +308,7 @@ func TestRunMigrate(t *testing.T) {
 		SchemaVersion int `yaml:"schemaVersion"`
 		Keys          map[string]struct {
 			Alg       string `yaml:"alg"`
-			PublicKey string `yaml:"publicKey"`
+			PublicKey string `yaml:"publickey"`
 		} `yaml:"keys"`
 		NFS            *config.NFS                      `yaml:"nfs"`
 		ISCSI          *config.ISCSI                    `yaml:"iscsi"`
