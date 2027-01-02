@@ -36,20 +36,26 @@ type GoNASConfig struct {
 	InsecureSkipVerify bool    `yaml:"insecureSkipVerify,omitempty"`
 }
 
-// MiddlewareKey is one named public key accepted by the middleware.
+// MiddlewareKey is one public key accepted by the middleware.
 type MiddlewareKey struct {
 	Alg       KeyType `yaml:"alg"`
 	PublicKey string  `yaml:"publickey"`
 }
 
-// MiddlewareConfig is the flattened middleware-side TCSI configuration for
-// one NAS server.
-type MiddlewareConfig struct {
-	SchemaVersion  int                       `yaml:"schemaVersion"`
-	Keys           map[string]*MiddlewareKey `yaml:"keys"`
+// MiddlewareClient is one client entry in the middleware-side TCSI
+// configuration.
+type MiddlewareClient struct {
+	Keys           []*MiddlewareKey          `yaml:"keys"`
 	NFS            *NFS                      `yaml:"nfs,omitempty"`
 	ISCSI          *ISCSI                    `yaml:"iscsi,omitempty"`
 	Configurations map[string]*Configuration `yaml:"configurations"`
+}
+
+// MiddlewareConfig is the middleware-side TCSI controller configuration for
+// one NAS server.
+type MiddlewareConfig struct {
+	SchemaVersion int                          `yaml:"schemaVersion"`
+	Clients       map[string]*MiddlewareClient `yaml:"clients"`
 }
 
 // HelmNASConfig is one NAS entry in a Helm chart values fragment. Only
@@ -136,7 +142,7 @@ func migrateWithKeyGen(cfg CSIConfiguration, generateKeyPair keyPairGenerator) (
 		}
 		endpoints[address] = name
 
-		middlewareConfig, err := migrateMiddlewareConfig(name, nas)
+		middlewareClient, err := migrateMiddlewareConfig(name, nas)
 		if err != nil {
 			return nil, err
 		}
@@ -152,8 +158,8 @@ func migrateWithKeyGen(cfg CSIConfiguration, generateKeyPair keyPairGenerator) (
 		if err := validatePublicKey(publicKey, parsedPrivateKey); err != nil {
 			return nil, fmt.Errorf("NAS %q: generated invalid publickey: %w", name, err)
 		}
-		middlewareConfig.Keys = map[string]*MiddlewareKey{
-			"default": {
+		middlewareClient.Keys = []*MiddlewareKey{
+			{
 				Alg:       DefaultKeyType,
 				PublicKey: publicKey,
 			},
@@ -176,7 +182,12 @@ func migrateWithKeyGen(cfg CSIConfiguration, generateKeyPair keyPairGenerator) (
 			InsecureSkipVerify: nas.InsecureSkipVerify,
 			Configurations:     helmConfigurations,
 		}
-		result.Middleware[name] = middlewareConfig
+		result.Middleware[name] = &MiddlewareConfig{
+			SchemaVersion: MiddlewareSchemaVersion,
+			Clients: map[string]*MiddlewareClient{
+				"default": middlewareClient,
+			},
+		}
 	}
 
 	return result, nil
@@ -207,7 +218,7 @@ func deriveTCSIAddress(apiURL string) (string, error) {
 	return scheme + "://" + parsed.Host, nil
 }
 
-func migrateMiddlewareConfig(name string, nas *FreeNAS) (*MiddlewareConfig, error) {
+func migrateMiddlewareConfig(name string, nas *FreeNAS) (*MiddlewareClient, error) {
 	if err := validateMiddlewareNFS(nas.NFS, "nfs"); err != nil {
 		return nil, fmt.Errorf("NAS %q: %w", name, err)
 	}
@@ -268,8 +279,7 @@ func migrateMiddlewareConfig(name string, nas *FreeNAS) (*MiddlewareConfig, erro
 		configurations[configName] = &copied
 	}
 
-	return &MiddlewareConfig{
-		SchemaVersion:  MiddlewareSchemaVersion,
+	return &MiddlewareClient{
 		NFS:            nas.NFS,
 		ISCSI:          nas.ISCSI,
 		Configurations: configurations,

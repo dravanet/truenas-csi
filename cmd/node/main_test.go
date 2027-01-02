@@ -306,13 +306,15 @@ func TestRunMigrate(t *testing.T) {
 	}
 	var middleware struct {
 		SchemaVersion int `yaml:"schemaVersion"`
-		Keys          map[string]struct {
-			Alg       string `yaml:"alg"`
-			PublicKey string `yaml:"publickey"`
-		} `yaml:"keys"`
-		NFS            *config.NFS                      `yaml:"nfs"`
-		ISCSI          *config.ISCSI                    `yaml:"iscsi"`
-		Configurations map[string]*config.Configuration `yaml:"configurations"`
+		Clients       map[string]struct {
+			Keys []struct {
+				Alg       string `yaml:"alg"`
+				PublicKey string `yaml:"publickey"`
+			} `yaml:"keys"`
+			NFS            *config.NFS                      `yaml:"nfs"`
+			ISCSI          *config.ISCSI                    `yaml:"iscsi"`
+			Configurations map[string]*config.Configuration `yaml:"configurations"`
+		} `yaml:"clients"`
 	}
 	if err := yaml.Unmarshal(middlewareData, &middleware); err != nil {
 		t.Fatalf("parse middleware configuration: %v", err)
@@ -320,17 +322,21 @@ func TestRunMigrate(t *testing.T) {
 	if middleware.SchemaVersion != 1 {
 		t.Fatalf("unexpected schemaVersion: %d", middleware.SchemaVersion)
 	}
-	if middleware.NFS == nil || middleware.NFS.Server != "nas.example" {
-		t.Fatalf("unexpected middleware NFS config: %+v", middleware.NFS)
+	client, ok := middleware.Clients["default"]
+	if !ok {
+		t.Fatalf("default client missing from middleware configuration: %s", middlewareData)
 	}
-	if middleware.ISCSI == nil || middleware.ISCSI.Portal != "nas.example:3260" ||
-		middleware.ISCSI.PortalID != 1 || middleware.ISCSI.VolBlockSize != "16K" {
-		t.Fatalf("unexpected middleware iSCSI config: %+v", middleware.ISCSI)
+	if client.NFS == nil || client.NFS.Server != "nas.example" {
+		t.Fatalf("unexpected middleware NFS config: %+v", client.NFS)
 	}
-	if len(middleware.Configurations) != 2 {
-		t.Fatalf("unexpected middleware configurations: %+v", middleware.Configurations)
+	if client.ISCSI == nil || client.ISCSI.Portal != "nas.example:3260" ||
+		client.ISCSI.PortalID != 1 || client.ISCSI.VolBlockSize != "16K" {
+		t.Fatalf("unexpected middleware iSCSI config: %+v", client.ISCSI)
 	}
-	sparse := middleware.Configurations["sparse"]
+	if len(client.Configurations) != 2 {
+		t.Fatalf("unexpected middleware configurations: %+v", client.Configurations)
+	}
+	sparse := client.Configurations["sparse"]
 	if sparse == nil || sparse.Dataset != "tank/sparse" ||
 		sparse.DeletePolicy != config.DeletePolicyRetain || !sparse.Sparse {
 		t.Fatalf("unexpected sparse middleware configuration: %+v", sparse)
@@ -353,10 +359,9 @@ func TestRunMigrate(t *testing.T) {
 	if expectedKey.Type() != config.DefaultKeyType {
 		t.Fatalf("unexpected migrated key type: %q", expectedKey.Type())
 	}
-	migratedKey, ok := middleware.Keys["default"]
-	if !ok ||
-		migratedKey.Alg != string(config.DefaultKeyType) ||
-		migratedKey.PublicKey != base64.StdEncoding.EncodeToString(expectedKey.PublicKey()) {
+	if len(client.Keys) != 1 ||
+		client.Keys[0].Alg != string(config.DefaultKeyType) ||
+		client.Keys[0].PublicKey != base64.StdEncoding.EncodeToString(expectedKey.PublicKey()) {
 		t.Fatal("middleware public key does not match Go private key")
 	}
 
@@ -454,5 +459,60 @@ func TestRunMigrateInputErrors(t *testing.T) {
 	}
 	if _, err := os.Stat(outDir); !os.IsNotExist(err) {
 		t.Fatalf("invalid migration created output directory: %v", err)
+	}
+}
+
+func TestRunMigrateWritesOneMiddlewareFilePerNAS(t *testing.T) {
+	tmp := t.TempDir()
+	inputPath := filepath.Join(tmp, "legacy.yml")
+	outDir := filepath.Join(tmp, "out")
+
+	legacy := `nas1:
+  apiurl: https://nas1.example/api/v2.0
+  apikey: secret1
+  configurations:
+    default:
+      dataset: tank/csi
+      deletePolicy: delete
+nas2:
+  apiurl: https://nas2.example/api/v2.0
+  apikey: secret2
+  configurations:
+    default:
+      dataset: tank/csi
+      deletePolicy: delete
+`
+	if err := os.WriteFile(inputPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{
+		"migrate", "-config", inputPath, "-out-dir", outDir,
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run migrate returned %d, stderr: %s", code, stderr.String())
+	}
+
+	for _, name := range []string{"nas1", "nas2"} {
+		path := filepath.Join(outDir, "middleware", name+".yml")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var middleware struct {
+			SchemaVersion int `yaml:"schemaVersion"`
+			Clients       map[string]struct {
+				Configurations map[string]*config.Configuration `yaml:"configurations"`
+			} `yaml:"clients"`
+		}
+		if err := yaml.Unmarshal(data, &middleware); err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		if middleware.SchemaVersion != 1 || len(middleware.Clients) != 1 {
+			t.Fatalf("unexpected middleware file %s: %s", path, data)
+		}
+		if _, ok := middleware.Clients["default"]; !ok {
+			t.Fatalf("default client missing from %s", path)
+		}
 	}
 }

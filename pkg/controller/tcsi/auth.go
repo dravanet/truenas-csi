@@ -23,7 +23,6 @@ import (
 )
 
 const (
-	authVersionV1 = "truenas-csi-auth-v1\x00"
 	authVersionV2 = "truenas-csi-auth-v2\x00"
 
 	metadataTimestamp = "x-csi-timestamp"
@@ -61,20 +60,6 @@ func appendUint32(dst []byte, value uint32) []byte {
 func appendLengthPrefixed(dst, value []byte) []byte {
 	dst = appendUint32(dst, uint32(len(value)))
 	return append(dst, value...)
-}
-
-func canonicalPayloadV1(
-	method, timestamp string,
-	nonce []byte,
-	digest []byte,
-) []byte {
-	payload := make([]byte, 0, 64+len(method)+len(timestamp)+len(nonce)+len(digest))
-	payload = append(payload, authVersionV1...)
-	payload = appendLengthPrefixed(payload, []byte(method))
-	payload = appendLengthPrefixed(payload, []byte(timestamp))
-	payload = appendLengthPrefixed(payload, nonce)
-	payload = appendLengthPrefixed(payload, digest)
-	return payload
 }
 
 func canonicalPayloadV2(

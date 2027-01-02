@@ -31,7 +31,14 @@ func fixedKeyGen(t *testing.T) keyPairGenerator {
 
 func TestMigrateLegacyConfiguration(t *testing.T) {
 	privateKey, publicKey := testMigrationKeyPair(t, 2)
+	backupPrivateKey, backupPublicKey := testMigrationKeyPair(t, 3)
+	// Migration iterates NAS names in sorted order: backup first, default second.
+	keyCalls := 0
 	generator := func() (string, string, error) {
+		keyCalls++
+		if keyCalls == 1 {
+			return backupPrivateKey, backupPublicKey, nil
+		}
 		return privateKey, publicKey, nil
 	}
 
@@ -113,6 +120,9 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 	if goBackup.TCSIAddress != "http://nas2.example" {
 		t.Fatalf("unexpected backup TCSI address: %q", goBackup.TCSIAddress)
 	}
+	if goBackup.PrivateKey != backupPrivateKey {
+		t.Fatal("unexpected backup private key")
+	}
 	if goBackup.InsecureSkipVerify {
 		t.Fatal("backup insecureSkipVerify should default to false")
 	}
@@ -154,16 +164,26 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 		t.Fatalf("unexpected backup Helm configurations: %v", helmBackup.Configurations)
 	}
 
-	middleware := result.Middleware["default"]
-	if middleware == nil {
+	if len(result.Middleware) != 2 {
+		t.Fatalf("unexpected middleware configurations: %v", result.Middleware)
+	}
+	defaultMiddleware := result.Middleware["default"]
+	if defaultMiddleware == nil {
 		t.Fatal("missing default middleware configuration")
 	}
-	if middleware.SchemaVersion != 1 {
-		t.Fatalf("unexpected schemaVersion: %d", middleware.SchemaVersion)
+	if defaultMiddleware.SchemaVersion != 1 {
+		t.Fatalf("unexpected schemaVersion: %d", defaultMiddleware.SchemaVersion)
 	}
-	if middleware.Keys["default"] == nil ||
-		middleware.Keys["default"].Alg != KeyTypeMLDSA65 ||
-		middleware.Keys["default"].PublicKey != publicKey {
+	if len(defaultMiddleware.Clients) != 1 {
+		t.Fatalf("default middleware configuration has %d clients", len(defaultMiddleware.Clients))
+	}
+	middleware := defaultMiddleware.Clients["default"]
+	if middleware == nil {
+		t.Fatal("missing default middleware client configuration")
+	}
+	if len(middleware.Keys) != 1 ||
+		middleware.Keys[0].Alg != KeyTypeMLDSA65 ||
+		middleware.Keys[0].PublicKey != publicKey {
 		t.Fatal("unexpected middleware public key")
 	}
 	if middleware.NFS == nil || middleware.NFS.Server != "nas1.example" {
@@ -188,7 +208,14 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 	if sparse.ISCSI == nil || sparse.ISCSI.PortalID != 2 {
 		t.Fatalf("iSCSI override was not preserved: %+v", sparse.ISCSI)
 	}
-	if result.Middleware["backup"].NFS != nil || result.Middleware["backup"].ISCSI != nil {
+	backupMiddleware := result.Middleware["backup"]
+	if backupMiddleware == nil || len(backupMiddleware.Clients) != 1 {
+		t.Fatal("missing backup middleware configuration")
+	}
+	if backupMiddleware.Clients["default"] == nil {
+		t.Fatal("default client missing from backup middleware configuration")
+	}
+	if backupMiddleware.Clients["default"].NFS != nil || backupMiddleware.Clients["default"].ISCSI != nil {
 		t.Fatal("unexpected NFS/iSCSI configuration on backup")
 	}
 
@@ -200,7 +227,7 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal Helm values: %v", err)
 	}
-	middlewareYAML, err := yaml.Marshal(middleware)
+	middlewareYAML, err := yaml.Marshal(defaultMiddleware)
 	if err != nil {
 		t.Fatalf("marshal middleware configuration: %v", err)
 	}
@@ -252,9 +279,17 @@ func TestMigrateLegacyConfiguration(t *testing.T) {
 	if err := yaml.Unmarshal(middlewareYAML, &migratedMiddleware); err != nil {
 		t.Fatalf("unmarshal migrated middleware configuration: %v", err)
 	}
-	if migratedMiddleware.Keys["default"] == nil ||
-		migratedMiddleware.Keys["default"].Alg != KeyTypeMLDSA65 ||
-		migratedMiddleware.Keys["default"].PublicKey != publicKey {
+	if migratedMiddleware.SchemaVersion != 1 {
+		t.Fatalf("unexpected migrated schemaVersion: %d", migratedMiddleware.SchemaVersion)
+	}
+	if len(migratedMiddleware.Clients) != 1 {
+		t.Fatalf("migrated middleware has %d clients", len(migratedMiddleware.Clients))
+	}
+	migratedDefault := migratedMiddleware.Clients["default"]
+	if migratedDefault == nil ||
+		len(migratedDefault.Keys) != 1 ||
+		migratedDefault.Keys[0].Alg != KeyTypeMLDSA65 ||
+		migratedDefault.Keys[0].PublicKey != publicKey {
 		t.Fatal("migrated middleware public key changed")
 	}
 }
@@ -295,8 +330,20 @@ func TestMigrateUsesDistinctKeys(t *testing.T) {
 			t.Fatalf("NAS %q has invalid private key: %v", name, err)
 		}
 		public := base64.StdEncoding.EncodeToString(key.PublicKey())
-		migratedKey := result.Middleware[name].Keys["default"]
-		if migratedKey == nil || migratedKey.PublicKey != public ||
+		nasMiddleware := result.Middleware[name]
+		if nasMiddleware == nil || len(nasMiddleware.Clients) != 1 {
+			t.Fatalf("NAS %q has invalid middleware configuration", name)
+		}
+		client := nasMiddleware.Clients["default"]
+		if client == nil {
+			t.Fatalf("NAS %q default client missing from middleware configuration", name)
+		}
+		clientKeys := client.Keys
+		if len(clientKeys) != 1 {
+			t.Fatalf("NAS %q has unexpected middleware keys: %v", name, clientKeys)
+		}
+		migratedKey := clientKeys[0]
+		if migratedKey.PublicKey != public ||
 			migratedKey.Alg != DefaultKeyType {
 			t.Fatalf("NAS %q public key does not match private key", name)
 		}
@@ -307,6 +354,48 @@ func TestMigrateUsesDistinctKeys(t *testing.T) {
 		}
 		if len(helm.Configurations) != 1 || helm.Configurations["default"] != nil {
 			t.Fatalf("NAS %q has unexpected Helm configurations: %v", name, helm.Configurations)
+		}
+	}
+}
+
+func TestMigrateSeparatesMiddlewareConfigurationsPerNAS(t *testing.T) {
+	cfg := CSIConfiguration{
+		"nas1": {
+			APIUrl: "http://nas1.example/api/v2.0",
+			Configurations: map[string]*Configuration{
+				"default": {
+					Dataset:      "tank/csi",
+					DeletePolicy: DeletePolicyDelete,
+				},
+			},
+		},
+		"nas2": {
+			APIUrl: "http://nas2.example/api/v2.0",
+			Configurations: map[string]*Configuration{
+				"default": {
+					Dataset:      "tank/csi",
+					DeletePolicy: DeletePolicyDelete,
+				},
+			},
+		},
+	}
+
+	result, err := Migrate(cfg)
+	if err != nil {
+		t.Fatalf("migrate failed: %v", err)
+	}
+	if len(result.Middleware) != 2 {
+		t.Fatalf("unexpected middleware configurations: %v", result.Middleware)
+	}
+	for name, middleware := range result.Middleware {
+		if middleware.SchemaVersion != 1 {
+			t.Fatalf("NAS %q schemaVersion = %d", name, middleware.SchemaVersion)
+		}
+		if len(middleware.Clients) != 1 {
+			t.Fatalf("NAS %q has %d clients", name, len(middleware.Clients))
+		}
+		if middleware.Clients["default"] == nil {
+			t.Fatalf("NAS %q default client missing", name)
 		}
 	}
 }

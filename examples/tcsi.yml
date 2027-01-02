@@ -19,7 +19,7 @@ default:
   tcsiaddress: https://192.168.111.91:443
   # Signing key algorithm. Required for client configuration; one of:
   # ml-dsa-44, ml-dsa-65, ml-dsa-87. Must match the `alg` of the
-  # middleware top-level `keys` entry holding the matching public key.
+  # middleware client `keys` list entry holding the matching public key.
   # The example privatekey below matches middleware's ML-DSA-44 example key.
   privatekeyalg: ml-dsa-44
   # Canonical padded base64 of the raw 32-byte private key seed for the chosen
